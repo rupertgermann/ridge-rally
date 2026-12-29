@@ -12,25 +12,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  package:
-    if: github.repository == 'rupertgermann/ridge-rally' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Fetch the game and share image from the exact push
-        run: |
-          mkdir _site
-          base="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA"
-          curl -fsS --retry 3 "$base/dist/rally.html" -o _site/index.html
-          curl -fsS --retry 3 "$base/public/social.jpg" -o _site/social.jpg
-          grep -Fq '<!doctype html>' _site/index.html
-          test "$(file --brief --mime-type _site/social.jpg)" = image/jpeg
-      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
-        with:
-          path: _site
-
   deploy:
-    needs: package
+    if: github.repository == 'rupertgermann/ridge-rally' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -40,5 +23,18 @@ jobs:
       name: github-pages
       url: ${{ steps.publish.outputs.page_url }}
     steps:
-      - id: publish
+      - name: Fetch the game and share image from the exact push
+        run: |
+          mkdir _site
+          base="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA"
+          curl -fsS --retry 3 "$base/dist/rally.html" -o _site/index.html
+          curl -fsS --retry 3 "$base/public/social.jpg" -o _site/social.jpg
+          grep -Fq '<!doctype html>' _site/index.html
+          test "$(file --brief --mime-type _site/social.jpg)" = image/jpeg
+      - name: Package the two files for Pages
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+      - name: Deploy to GitHub Pages
+        id: publish
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
