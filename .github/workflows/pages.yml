@@ -5,8 +5,7 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: pages
@@ -19,16 +18,11 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Fetch the game and share image from the exact push
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir _site
-          fetch_pages_file() {
-            gh api "repos/$GITHUB_REPOSITORY/contents/$1?ref=$GITHUB_SHA" \
-              -H 'Accept: application/vnd.github.raw+json' > "_site/$2"
-          }
-          fetch_pages_file dist/rally.html index.html
-          fetch_pages_file public/social.jpg social.jpg
+          base="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA"
+          curl -fsS --retry 3 "$base/dist/rally.html" -o _site/index.html
+          curl -fsS --retry 3 "$base/public/social.jpg" -o _site/social.jpg
           grep -Fq '<!doctype html>' _site/index.html
           test "$(file --brief --mime-type _site/social.jpg)" = image/jpeg
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
