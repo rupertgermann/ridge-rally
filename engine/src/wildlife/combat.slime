@@ -1,0 +1,392 @@
+//! The player's side of a fight: guarding, parrying, striking and cutting up
+//! what they brought down.
+
+use cues.{HURT, DRAW, PARRY, SWING, BUTCHER}
+
+use motion.{FLINCH}
+
+use sandbox.{Game, Input, view}
+
+use crate.wildlife.being.{Wild, Guard, PLAYER, NOBODY, TARGETS, alive, perform, say}
+
+use crate.wildlife.compass.{facing}
+
+use crate.wildlife.flesh.{harm}
+
+use crate.wildlife.species.{temper, label}
+
+use crate.wildlife.voice.{connect}
+
+/// Share of a strike's duration at which teeth, tusks or claws land.
+pub const CONTACT: f32 = 0.45
+
+// Seconds a parry stays open.
+const OPENING: f32 = 0.36
+
+// Seconds after a wound before the body starts to mend.
+const MENDING: f32 = 8.0
+
+const ARM: f32 = 3.27
+
+const LONG_ARM: f32 = 3.75
+
+/// Take health from the player. Fresh wounds shield for a moment.
+pub fn wound(mut w: Wild, amount: f32) {
+    if w.hurt > 0.08 {
+        return
+    }
+    w.health = max(0.0, w.health - amount)
+    w.hurt = 1.0
+    w.rest = MENDING
+    say(mut w.calls, HURT, NOBODY, w.you.eye, 0.8, 1.0, amount)
+}
+
+// One draw of the pick per press. A short tap can complete its deflection
+// after release. Holding it up catches a weaker blow after the opening closes.
+pub fn defend(mut w: Wild, g: Game, mut input: Input, dt: f32) {
+    let mut d = w.host
+    let pick = if input.select > 0 {
+        input.select == 1
+    } else {
+        g.selected == 1
+    }
+    let down = pick && input.place
+    if pick {
+        input.place = false
+    }
+    d.facing = facing(g.yaw)
+    d.recovery = max(0.0, d.recovery - dt)
+    d.window = max(0.0, d.window - dt)
+    d.recoil = max(0.0, d.recoil - 6.1 * dt)
+    if down && !d.held && w.phase == 0.0 && d.recovery <= 0.0 {
+        d.window = OPENING
+        d.recovery = 0.81
+        say(mut w.calls, DRAW, NOBODY, view(g) + vec3(d.facing.x, -0.3, d.facing.y) * 0.5, 0.56, 1.0, 0.0)
+    }
+    d.held = down
+    if !pick || input.mine && d.recovery < 0.7 {
+        d.window = 0.0
+    }
+    let braced = (down && !input.mine || d.window > 0.0) && w.phase == 0.0
+    if braced {
+        input.mine = false
+        d.raise = min(1.0, d.raise + 12.3 * dt)
+    } else {
+        d.raise = max(0.0, d.raise - 6.9 * dt)
+    }
+    w.host = d
+    w.guard = d.raise * (1.0 - 0.38 * d.recoil)
+}
+
+/// A strike by an animal reaches the player. A parry throws the attacker
+/// back and leaves it open. A raised pick softens the blow.
+pub fn suffer(mut w: Wild, i: usize, toward: vec2) {
+    let d = w.host
+    let a = w.animals[i]
+    let t = temper(a.form)
+    let front = dot(d.facing, toward) < -0.42
+    let clash = w.you.eye - vec3(toward.x * 0.6, 0.35, toward.y * 0.6)
+    if front && d.window > 0.0 {
+        let weight = max(1.0, t.tough)
+        w.animals[i].stun = 1.14 / sqrt(weight)
+        w.animals[i].push = -toward * (8.38 / weight)
+        w.animals[i].speed = 0.0
+        w.animals[i].blow = vec3(-toward.x, 0.3, -toward.y)
+        perform(mut w.animals[i], FLINCH, w.animals[i].stun)
+        w.host.recoil = 1.0
+        w.notice = 11
+        say(mut w.calls, PARRY, NOBODY, clash, 0.88, a.scale, 1.0)
+        return
+    }
+    let force = t.force * min(1.3, a.scale)
+    if front && d.held && d.raise > 0.6 {
+        wound(mut w, force * 0.32)
+        w.host.recoil = 0.6
+        w.notice = 12
+        say(mut w.calls, PARRY, NOBODY, clash, 0.34, a.scale, 0.0)
+    } else {
+        connect(mut w, i)
+        wound(mut w, force)
+    }
+}
+
+/// Where a weapon met a body.
+@copy
+struct Hit {
+    index: i32,
+    far: f32,
+    vital: f32,
+}
+
+// Distance along the ray to the hide of one capsule, or 1000.
+fn cross_zone(a: vec3, b: vec3, radius: f32, origin: vec3, ray: vec3) -> f32 {
+    let axis = b - a
+    let from = a - origin
+    let along = dot(axis, ray)
+    let square = axis.len_sq()
+    let bend = square - along * along
+    // The closest pair of points on the ray and the axis of the capsule.
+    let s = if bend < 0.00001 {
+        0.5
+    } else {
+        clamp((dot(from, ray) * along - dot(from, axis)) / bend, 0.0, 1.0)
+    }
+    let point = from + axis * s
+    let reach = dot(point, ray)
+    let side = point.len_sq() - reach * reach
+    if side >= radius * radius {
+        return 1000.0
+    }
+    let half = sqrt(radius * radius - side)
+    if reach + half < 0.0 {
+        1000.0
+    } else {
+        max(0.0, reach - half)
+    }
+}
+
+// The nearest body on the way.
+fn trace(w: Wild, origin: vec3, ray: vec3, range: f32, pad: f32) -> Hit {
+    let mut hit = Hit { index: NOBODY, far: range, vital: 1.0 }
+    for i in 0usize..w.animals.len() {
+        let a = w.animals[i]
+        if !alive(a) || (a.p - origin).len() > range + 2.7 {
+            continue
+        }
+        let entry = enter(w, i, origin, ray, pad)
+        if entry.x < hit.far {
+            hit = Hit { index: i.to_i32(), far: entry.x, vital: entry.y }
+        }
+    }
+    hit
+}
+
+// Where the ray enters one body and how grave a wound it makes. The blow
+// drives on through the hide, so what lies a hand's breadth behind decides.
+fn enter(w: Wild, i: usize, origin: vec3, ray: vec3, pad: f32) -> vec2 {
+    let mut entry = 1000.0
+    let mut depth = [1000.0; 10]
+    for k in 0usize..TARGETS {
+        let t = w.targets[i * TARGETS + k]
+        if t.radius > 0.0 {
+            depth[k] = cross_zone(t.a, t.b, t.radius + pad, origin, ray)
+            entry = min(entry, depth[k])
+        }
+    }
+    let mut vital = 0.0
+    for k in 0usize..TARGETS {
+        if depth[k] < entry + 0.22 {
+            vital = max(vital, w.targets[i * TARGETS + k].vital)
+        }
+    }
+    vec2(entry, vital)
+}
+
+fn strike(mut w: Wild, hit: Hit, force: f32, origin: vec3, ray: vec3) {
+    let i = hit.index.to_usize()
+    let counter = w.animals[i].stun > 0.0
+    let power = force * hit.vital * if counter {
+        1.86
+    } else {
+        1.0
+    }
+    if counter {
+        w.animals[i].stun = 0.0
+        w.notice = 14
+    }
+    harm(mut w, i, power, origin + ray * hit.far, ray, PLAYER)
+    if !alive(w.animals[i]) {
+        w.notice = if w.animals[i].meat < 1.0 {
+            10
+        } else {
+            5
+        }
+    }
+}
+
+/// Let a spear fly from `a` to `b`. Returns whether it struck an animal.
+pub fn pierce(mut w: Wild, a: vec3, b: vec3, power: f32) -> bool {
+    let delta = b - a
+    let distance = delta.len()
+    if distance < 0.00001 {
+        return false
+    }
+    let ray = delta / distance
+    let hit = trace(w, a, ray, distance, 0.03)
+    if hit.index == NOBODY {
+        return false
+    }
+    strike(mut w, hit, 0.24 + 0.52 * power, a, ray)
+    true
+}
+
+/// Swing the pick at whatever stands under the crosshair, or cut up what
+/// lies there.
+pub fn fight(mut w: Wild, g: Game, mut input: Input, dt: f32) {
+    let c = g.pitch.cos()
+    let ray = vec3(g.yaw.sin() * c, g.pitch.sin(), -g.yaw.cos() * c)
+    let tempered = g.stock[18] > 0
+    let reach = if tempered {
+        LONG_ARM
+    } else {
+        ARM
+    }
+    let origin = view(g)
+    let range = if g.hit != 0 {
+        min(reach, (g.target - origin).len() + 0.13)
+    } else {
+        reach
+    }
+    let hit = trace(w, origin, ray, range, 0.1)
+    w.focus = 0
+    w.enemy_hp = 0.0
+    w.carcass = false
+    if hit.index != NOBODY {
+        w.focus = label(g, w.animals[hit.index.to_usize()])
+        w.enemy_hp = w.animals[hit.index.to_usize()].health
+    }
+    let pace = if tempered {
+        2.63
+    } else {
+        2.04
+    }
+    // Holding a strike after the animal retreats must not dig up the camp.
+    if !input.mine {
+        w.attacking = false
+    }
+    if w.phase == 0.0 && hit.index != NOBODY && input.mine {
+        w.attacking = true
+        w.swing = hit.index
+        w.phase = 0.001
+        let hand = origin + vec3(w.host.facing.x, -0.3, w.host.facing.y) * 0.5
+        say(mut w.calls, SWING, NOBODY, hand, 1.0, 1.0, 0.49 / pace)
+    }
+    if w.phase == 0.0 && hit.index == NOBODY {
+        butcher(mut w, g, mut input, origin, ray, dt)
+    } else {
+        w.dressing = 0.0
+    }
+    if w.attacking {
+        input.mine = false
+    }
+    if w.phase == 0.0 {
+        return
+    }
+    input.mine = false
+    let old = w.phase
+    w.phase += dt * pace
+    if old < 0.49 && w.phase >= 0.49 && w.swing != NOBODY {
+        land(mut w, g, hit, origin, ray, reach)
+    }
+    if w.phase >= 1.0 {
+        w.phase = 0.0
+        w.swing = NOBODY
+    }
+}
+
+// The swing was aimed when it began. An animal that moved a little since then
+// is still hit, one that got away is not.
+fn land(mut w: Wild, g: Game, hit: Hit, origin: vec3, ray: vec3, reach: f32) {
+    let a = w.animals[w.swing.to_usize()]
+    let delta = a.p.xz - origin.xz
+    let far = delta.len()
+    let clear = g.hit == 0 || (g.target - origin).len() + 0.29 >= far
+    let follow = abs(a.p.y - w.you.feet.y) < 1.7 && clear && dot(delta, w.host.facing) > 0.84 * far && far < 2.55
+    if !alive(a) || far > reach + 0.51 || hit.index != w.swing && !follow {
+        return
+    }
+    let blow = if hit.index == w.swing {
+        hit
+    } else {
+        Hit { index: w.swing, far: min(far, reach), vital: 1.0 }
+    }
+    let force = if g.stock[18] > 0 {
+        0.44
+    } else {
+        0.27
+    }
+    strike(mut w, blow, force, origin, ray)
+    w.enemy_hp = w.animals[blow.index.to_usize()].health
+}
+
+// Hold the strike on a carcass to cut it up. A stag takes longer than a hare.
+fn butcher(mut w: Wild, g: Game, mut input: Input, origin: vec3, ray: vec3, dt: f32) {
+    let mut found = NOBODY
+    let mut nearest = 0.85
+    for i in 0usize..w.animals.len() {
+        let a = w.animals[i]
+        if a.form == 0 || a.health > 0.0 || a.meat < 1.0 || a.clock < 0.9 {
+            continue
+        }
+        let to = a.p + vec3(0.0, 0.3 * a.scale, 0.0) - origin
+        let along = clamp(dot(to, ray), 0.0, ARM)
+        let miss = (to - ray * along).len()
+        if miss < nearest {
+            nearest = miss
+            found = i.to_i32()
+        }
+    }
+    if found == NOBODY {
+        w.dressing = 0.0
+        return
+    }
+    let i = found.to_usize()
+    w.focus = label(g, w.animals[i])
+    w.carcass = true
+    if !input.mine {
+        w.dressing = 0.0
+        return
+    }
+    input.mine = false
+    // Holding on when the work is done must not dig up the ground beneath.
+    w.attacking = true
+    let meat = w.animals[i].meat
+    let old = w.dressing
+    w.dressing += dt / (1.1 + 0.42 * meat)
+    let strokes = 2.0 + meat
+    if (old * strokes).floor() < (w.dressing * strokes).floor() || old == 0.0 {
+        say(mut w.calls, BUTCHER, NOBODY, w.animals[i].p + vec3(0.0, 0.25, 0.0), 1.0, w.animals[i].scale, old)
+    }
+    if w.dressing < 1.0 {
+        return
+    }
+    w.gathered = meat.trunc_i32()
+    w.food = min(999999, w.food + w.gathered)
+    w.notice = 4
+    w.animals[i].meat = 0.0
+    w.animals[i].spread = 0.22
+    w.animals[i].blood = 1.0
+    w.dressing = 0.0
+}
+
+/// Forget the fight, as when arriving somewhere else.
+pub fn disengage(mut w: Wild) {
+    w.focus = 0
+    w.enemy_hp = 0.0
+    w.carcass = false
+    w.dressing = 0.0
+    w.hurt = 0.0
+    w.phase = 0.0
+    w.swing = NOBODY
+    w.attacking = false
+    w.mercy = 0.0
+    w.guard = 0.0
+    w.host = Guard {
+        facing: vec2(0.0),
+        held: false,
+        window: 0.0,
+        recovery: 0.0,
+        recoil: 0.0,
+        raise: 0.0,
+    }
+}
+
+test "a capsule is met at its hide and missed beside it" {
+    let a = vec3(-0.5, 1.0, -3.0)
+    let b = vec3(0.5, 1.0, -3.0)
+    let ray = vec3(0.0, 0.0, -1.0)
+    assert abs(cross_zone(a, b, 0.2, vec3(0.0, 1.0, 0.0), ray) - 2.8) < 0.001
+    assert cross_zone(a, b, 0.2, vec3(0.0, 1.21, 0.0), ray) == 1000.0
+    assert cross_zone(a, b, 0.2, vec3(0.0, 1.0, -4.0), ray) == 1000.0
+    assert cross_zone(a, b, 0.2, vec3(0.0, 1.0, -3.0), ray) == 0.0
+}

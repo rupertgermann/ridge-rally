@@ -1,0 +1,312 @@
+//! A timbered adit in the Frostpine drift and its rope ladder in Deepvault.
+
+use sandbox.{Game, ground, vault}
+
+use crate.mesh.{Mesh, tube, fastener, timber, stone, lamp}
+
+use crate.valley.{hash}
+
+pub fn marker() -> vec2 {
+    vec2(-152.0, -119.0)
+}
+
+fn site(g: Game) -> vec2 {
+    if g.realm == 1 {
+        vec2(-2.65, -3.95)
+    } else {
+        marker()
+    }
+}
+
+fn existing(g: Game) -> bool {
+    g.realm == 1 || g.realm == 0 && g.offset == vec2(0.0)
+}
+
+pub fn enclosed(g: Game, p: vec2) -> bool {
+    existing(g) && (p - site(g)).len_sq() < if g.realm == 1 {
+        1.6
+    } else {
+        11.0
+    }
+}
+
+fn center(g: Game, h: [f32]) -> vec3 {
+    let p = site(g)
+    vec3(p.x, ground(h, p.x, p.y), p.y)
+}
+
+fn outward(g: Game) -> vec3 {
+    if g.realm == 1 {
+        vec3(2.65, 0.0, 3.95).normalize()
+    } else {
+        vec3(-5.0, 0.0, 12.0).normalize()
+    }
+}
+
+fn hook(g: Game, h: [f32]) -> vec3 {
+    let n = outward(g)
+    let right = vec3(n.z, 0.0, -n.x)
+    let at = center(g, h)
+    if g.realm == 1 {
+        at + right * 0.84 + n * 0.29 + vec3(0.0, 1.52, 0.0)
+    } else {
+        at - right * 1.28 + n * 0.46 + vec3(0.0, 1.68, 0.0)
+    }
+}
+
+pub fn light(g: Game, h: [f32]) -> vec4 {
+    if !existing(g) || (site(g) - g.eye.xz).len_sq() > 400.0 {
+        return vec4(0.0)
+    }
+    if g.realm == 0 {
+        let along = dot(center(g, h) - g.eye, outward(g))
+        if along > 5.0 {
+            let n = outward(g)
+            let hang = center(g, h) - n * 10.0 + vec3(n.z, 0.0, -n.x) * 1.19 - vec3(0.0, 3.38, 0.0)
+            return vec4(hang, 3.41)
+        }
+    }
+    let strength = if g.realm == 1 {
+        0.74
+    } else {
+        4.9
+    }
+    vec4(hook(g, h) + vec3(0.0, 0.24, 0.0), strength)
+}
+
+fn rope(mut v: [f32], mut ids: [u32], mut m: Mesh, a: vec3, b: vec3, radius: f32, slack: f32) {
+    let first = m.vertex
+    let count = if slack > 0.0 {
+        14usize
+    } else {
+        1usize
+    }
+    let up = vec3(0.0, 1.0, 0.0)
+    let delta = b - a
+    let right = if delta.xz.len_sq() < 0.00001 {
+        vec3(1.0, 0.0, 0.0)
+    } else {
+        cross(up, delta).normalize()
+    }
+    for j in 0usize..count + 1usize {
+        let t = j.to_f32() / count.to_f32()
+        let pos = a + delta * t - up * (4.0 * slack * t * (1.0 - t))
+        let axis = delta - up * (4.0 * slack * (1.0 - 2.0 * t))
+        tube(mut v, mut ids, mut m, first, pos, right, cross(axis, right).normalize(), vec4(19.0, 1.2, radius, t * delta.len() * 0.43))
+    }
+}
+
+fn hang(mut v: [f32], mut ids: [u32], mut m: Mesh, base: vec3, beam: vec3) {
+    lamp(mut v, mut ids, mut m, base - vec3(0.5, 0.0, 0.5))
+    rope(mut v, mut ids, mut m, base + vec3(0.0, 0.697, 0.0), beam, 0.015, 0.0)
+}
+
+fn ladder(mut v: [f32], mut ids: [u32], mut m: Mesh, at: vec3, x: vec3, n: vec3, span: f32) {
+    let up = vec3(0.0, 1.0, 0.0)
+    let rows = (span / 0.32).floor().trunc_i32().to_usize()
+    for j in 0usize..2usize {
+        let side = j.to_f32() * 2.0 - 1.0
+        let edge = at + x * (0.285 * side)
+        rope(mut v, mut ids, mut m, edge, edge + up * span, 0.027, 0.0)
+    }
+    for i in 1usize..rows {
+        let p = at + up * (i.to_f32() * 0.32)
+        timber(mut v, mut ids, mut m, p, x * 0.696, up * 0.061, 0.069, 0.84 + 0.45 * hash(i.to_u32()))
+        for j in 0usize..2usize {
+            let edge = p + x * (0.285 * (j.to_f32() * 2.0 - 1.0))
+            let first = m.vertex
+            for k in 0usize..17usize {
+                let t = k.to_f32() / 16.0
+                let a = t * 12.56637
+                let radial = n * a.cos() + up * a.sin()
+                tube(mut v, mut ids, mut m, first, edge + radial * 0.044 + x * ((t - 0.5) * 0.04), radial, x, vec4(19.0, 0.85, 0.012, t))
+            }
+        }
+    }
+}
+
+fn ascent(mut v: [f32], mut ids: [u32], mut m: Mesh, at: vec3, x: vec3, n: vec3, light: vec3) {
+    let up = vec3(0.0, 1.0, 0.0)
+    let span = clamp(vault(at.xz) - at.y + 0.67, 2.64, 30.0)
+    ladder(mut v, mut ids, mut m, at, x, n, span)
+    let top = at + up * (span - 1.44)
+    for i in 0usize..2usize {
+        let side = i.to_f32() * 2.0 - 1.0
+        timber(mut v, mut ids, mut m, top + x * (side * 0.56), n * 1.64, up * 0.24, 0.22, 0.98)
+        timber(mut v, mut ids, mut m, top + n * (side * 0.54), x * 1.78, up * 0.22, 0.21, 0.88)
+        timber(mut v, mut ids, mut m, at + x * (side * 0.74) + up * 1.02 - n * 0.12, up * 3.14, x * 0.165, 0.155, 1.05)
+    }
+    let lintel = at + up * 2.52
+    timber(mut v, mut ids, mut m, lintel - n * 0.12, x * 2.14, up * 0.14, 0.15, 0.86)
+    timber(mut v, mut ids, mut m, lintel + x * 0.84 + n * 0.094, n * 0.62, up * 0.094, 0.104, 0.92)
+    hang(mut v, mut ids, mut m, light, light + up * 1.0)
+    for j in 0usize..6usize {
+        let plank = at + n * (j.to_f32() * 0.194 - 0.22) + up * 0.036
+        timber(mut v, mut ids, mut m, plank, x * 1.76, n * 0.184, 0.14, 0.88 + hash(j.to_u32()) * 0.24)
+    }
+}
+
+// Sleeper ends bed down independently on the snow. Between the posts
+// the sag follows the actual grade instead of a level reference plane.
+fn approach(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], at: vec3, x: vec3, n: vec3) {
+    let up = vec3(0.0, 1.0, 0.0)
+    let mut previous = [vec3(0.0); 2]
+    for i in 0usize..21usize {
+        let u = i.to_f32()
+        let mut p = at + n * (0.29 + u * 0.47)
+        p.y = ground(h, p.x, p.z)
+        let key = 719u32 + i.to_u32() * 13u32
+        let left = p - x * 0.72
+        let right = p + x * 0.72
+        let tilt = ground(h, right.x, right.z) - ground(h, left.x, left.z)
+        let length = x * (1.31 + hash(key) * 0.24) + up * tilt
+        timber(mut v, mut ids, mut m, p, length, n * 0.185, 0.2, 0.76 + hash(key + 2u32) * 0.32)
+        for j in 0usize..2usize {
+            let sign = j.to_f32() * 2.0 - 1.0
+            let mut edge = p + x * (sign * 1.17)
+            edge.y = ground(h, edge.x, edge.z)
+            if i % 5usize == 0usize {
+                let end = edge + up * 0.81
+                if i != 0usize {
+                    timber(mut v, mut ids, mut m, edge + up * 0.298, up * 1.28, x * 0.128, 0.13, 0.95)
+                    rope(mut v, mut ids, mut m, previous[j], end, 0.022, 0.18)
+                    fastener(mut v, mut ids, mut m, end + n * 0.065, n, 0.031, 0.69)
+                }
+                previous[j] = end
+            }
+            if i < 5usize {
+                let next = p + n * 0.47
+                let rise = ground(h, next.x, next.z) - p.y
+                let rail = n * 0.47 + up * rise
+                let foot = p + x * (sign * 0.461) + up * (0.095 + sign * tilt * 0.32)
+                timber(mut v, mut ids, mut m, foot + rail * 0.5, rail, x * 0.071, 0.092, 0.57)
+                fastener(mut v, mut ids, mut m, foot + up * 0.051, up, 0.031, 0.97)
+            }
+            let mut rock = edge + x * (sign * (0.17 + hash(key) * 0.71))
+            rock.y = ground(h, rock.x, rock.z)
+            stone(mut v, mut ids, mut m, h, rock, 0.09 + hash(key + 6u32) * 0.33, key + j.to_u32(), vec2(-999.0))
+        }
+    }
+}
+
+fn portal(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], p: vec3, x: vec3, n: vec3, light: vec3) {
+    let up = vec3(0.0, 1.0, 0.0)
+    let grid = vec2(-999.0)
+    for j in 0usize..2usize {
+        let side = j.to_f32() * 2.0 - 1.0
+        let edge = x * side
+        let post = p + edge * 1.28
+        for i in 0usize..17usize {
+            let seed = 43672u32 + 113u32 * j.to_u32() + i.to_u32() * 17u32
+            let scale = if i < 4usize {
+                2.2 + hash(seed) * 0.68
+            } else {
+                0.44 + hash(seed + 2u32) * 1.29
+            }
+            let mut pos = p + edge * (1.34 + scale * 0.87 + hash(seed + 4u32) * 0.85)
+            pos += n * (hash(seed + 1u32) * 3.9 - 2.24)
+            pos.y = ground(h, pos.x, pos.z) + scale * (0.16 + hash(seed + 5u32) * 0.66)
+            stone(mut v, mut ids, mut m, h, pos, scale, seed, grid)
+        }
+        timber(mut v, mut ids, mut m, post + up * 1.24, up * 3.47, x * 0.32, 0.34, 0.84)
+        let brace = up * 0.79 - edge * 0.69
+        timber(mut v, mut ids, mut m, post + up * 2.28 - edge * 0.47, brace, n * 0.236, 0.213, 1.04)
+        for i in 0usize..2usize {
+            let pin = post + up * 2.28 - edge * 0.47 + brace * (i.to_f32() * 0.76 - 0.38)
+            fastener(mut v, mut ids, mut m, pin + n * 0.12, n, 0.046, 0.87)
+        }
+        timber(mut v, mut ids, mut m, post + edge * 0.28 - n * 0.44 + up * 1.16, up * 3.64, x * 0.28, 0.29, 0.54)
+        for i in 0usize..4usize {
+            let y = [0.28, 1.86, 2.62, 2.88]
+            fastener(mut v, mut ids, mut m, post + n * 0.174 + up * y[i], n, 0.048, 0.85)
+        }
+        for i in 0usize..12usize {
+            let row = i.to_f32()
+            let span = 1.35 - 0.025 * row
+            let wall = post - n * 0.82 + up * (row * 0.245 + 0.057)
+            timber(mut v, mut ids, mut m, wall, n * span, up * 0.243, 0.188, 0.34 + hash(i.to_u32()) * 0.16)
+        }
+        for i in 0usize..3usize {
+            let arch = post - n * (0.37 + i.to_f32() * 0.45) - edge * (0.17 + i.to_f32() * 0.09)
+            timber(mut v, mut ids, mut m, arch + up * 1.33, up * 2.8, x * 0.17, 0.18, 0.34 - i.to_f32() * 0.14)
+        }
+        let bar = post + up * 2.61 + n * 0.265
+        timber(mut v, mut ids, mut m, bar, n * 0.64, x * 0.097, 0.099, 1.15)
+        hang(mut v, mut ids, mut m, light + x * (j.to_f32() * 2.56), bar + n * 0.195)
+    }
+    for i in 0usize..4usize {
+        let t = i.to_f32()
+        timber(mut v, mut ids, mut m, p - n * (t * 0.45) + up * 2.89, x * 3.38, up * 0.314, 0.365, 0.93)
+    }
+    for i in 0usize..8usize {
+        let a = p + x * (i.to_f32() * 0.43 - 1.505) - n * 0.86 + up * 3.068
+        timber(mut v, mut ids, mut m, a, n * 2.67, x * 0.422, 0.134, 0.97)
+    }
+    // The stone cap bears on the lintel. Keep the skirt out of the doorway.
+    for i in 0usize..9usize {
+        let key = 224u32 + 67u32 * i.to_u32()
+        let shift = hash(key + 1u32) * 3.9 - 1.95
+        let a = p + up * 3.27 - n * (1.12 + hash(key + 3u32) * 1.64) + x * shift
+        let start = m.vertex
+        stone(mut v, mut ids, mut m, h, a, 1.23 + 0.93 * hash(key), key, grid)
+        for k in start..m.vertex {
+            let y = k * 10usize + 1usize
+            v[y] = max(v[y], p.y + 3.09)
+        }
+    }
+    // Follow the grade of the adit with braced timber sets, ceiling
+    // lagging and a suspended guide rope leading to the first gallery.
+    let axis = -n - up * 0.53
+    let mut prior = p + up * 1.36 + x * 1.22
+    for i in 0usize..5usize {
+        let run = 2.0 + i.to_f32() * 2.67
+        let foot = p + axis * run - up * 0.24
+        let cap = foot + up * 3.28
+        for j in 0usize..2usize {
+            let edge = x * (j.to_f32() * 2.0 - 1.0)
+            timber(mut v, mut ids, mut m, foot + edge * 1.43 + up * 1.42, up * 3.84, edge * 0.24, 0.27, 0.88)
+            timber(mut v, mut ids, mut m, cap + edge * 1.073 - up * 0.43, up * 0.87 - edge * 0.63, n * 0.19, 0.17, 1.0)
+            fastener(mut v, mut ids, mut m, cap + edge * 1.41 + n * 0.16, n, 0.055, 0.92)
+        }
+        timber(mut v, mut ids, mut m, cap, x * 3.78, up * 0.29, 0.32, 1.09)
+        let attach = foot + x * 1.23 + up * 1.13
+        rope(mut v, mut ids, mut m, prior, attach, 0.024, 0.18)
+        prior = attach
+        if i == 3usize {
+            hang(mut v, mut ids, mut m, foot + x * 1.19 + up * 1.98, cap + x * 1.19)
+        }
+    }
+    for i in 0usize..10usize {
+        let lateral = i.to_f32() * 0.353 - 1.5885
+        let plank = p + axis * 4.8 + x * lateral + up * 3.29
+        timber(mut v, mut ids, mut m, plank, axis * 8.38, x * 0.35, 0.18, 0.73 + hash(i.to_u32()) * 0.33)
+    }
+    for i in 0usize..2usize {
+        let side = i.to_f32() * 2.0 - 1.0
+        for j in 0usize..12usize {
+            let y = j.to_f32() * 0.28
+            timber(mut v, mut ids, mut m, p + axis * 4.2 + x * (side * 1.68) + up * y, axis * 6.01, up * 0.274, 0.19, 0.81)
+        }
+    }
+    approach(mut v, mut ids, mut m, h, p, x, n)
+}
+
+pub fn draw(mut v: [f32], mut ids: [u32], mut m: Mesh, g: Game, h: [f32]) {
+    let reserve = if g.realm == 1 {
+        38000usize
+    } else {
+        28500usize
+    }
+    if !existing(g) || (m.vertex + reserve) * 10usize >= v.len() || m.index + reserve * 6usize >= ids.len() {
+        return
+    }
+    let p = center(g, h)
+    let n = outward(g)
+    let x = vec3(n.z, 0.0, -n.x)
+    let base = hook(g, h)
+    if g.realm == 1 {
+        ascent(mut v, mut ids, mut m, p, x, n, base)
+    } else {
+        portal(mut v, mut ids, mut m, h, p, x, n, base)
+    }
+}

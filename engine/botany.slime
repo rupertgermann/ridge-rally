@@ -1,0 +1,656 @@
+//! Once at startup, rasterize the local flora into premultiplied RGBA.
+//! Coverage survives mipmapping, even on the finest sprays of needles.
+
+fn random(mut seed: u32) -> f32 {
+    seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    (seed >> 8u32).to_f32() / 16777216.0
+}
+
+fn vary(mut seed: u32) -> f32 {
+    2.0 * random(mut seed) - 1.0
+}
+
+fn channel(x: f32) -> u32 {
+    clamp(x + 0.5, 0.0, 255.0).trunc_i32().to_u32()
+}
+
+fn pack(rgb: vec3) -> u32 {
+    channel(rgb.x) | channel(rgb.y) << 8u32 | channel(rgb.z) << 16u32 | 4278190080u32
+}
+
+fn blend(dst: u32, src: u32, a: u32) -> u32 {
+    let b = 256u32 - a
+    let mask = 16711935u32
+    let rb = (dst & mask) * b + (src & mask) * a >> 8u32
+    let ga = (dst >> 8u32 & mask) * b + (src >> 8u32 & mask) * a
+    rb & mask | ga & 4278255360u32
+}
+
+// Scan along the dominant axis so a 1px diagonal blade covers as many
+// samples as an upright blade of the same length.
+fn stroke(mut tex: [u32], p: vec2, q: vec2, start: f32, end: f32, rgb: vec3) {
+    let d = q - p
+    let steep = abs(d.y) > abs(d.x)
+    let x = if steep {
+        p.y
+    } else {
+        p.x
+    }
+    let y = if steep {
+        p.x
+    } else {
+        p.y
+    }
+    let dx = if steep {
+        d.y
+    } else {
+        d.x
+    }
+    let dy = if steep {
+        d.x
+    } else {
+        d.y
+    }
+    if abs(dx) < 0.01 {
+        return
+    }
+    let slope = dy / dx
+    let scale = sqrt(1.0 + slope * slope) * 0.5
+    let rgb8 = pack(rgb)
+    let mut i = max(0.0, min(x, x + dx) + 0.5).trunc_i32()
+    let stop = min(1024.0, max(x, x + dx) + 0.5).trunc_i32()
+    while i < stop {
+        let offset = i.to_f32() + 0.5 - x
+        let r = scale * (start + (end - start) * (offset / dx))
+        let lo = y + offset * slope - r
+        let hi = y + offset * slope + r
+        let mut j = max(0.0, lo).trunc_i32()
+        let last = min(1024.0, hi.ceil()).trunc_i32()
+        while j < last {
+            let k = if steep {
+                i * 1024 + j
+            } else {
+                j * 1024 + i
+            }.to_usize()
+            let coverage = min(hi, j.to_f32() + 1.0) - max(lo, j.to_f32())
+            let a = clamp(coverage * 256.0, 0.0, 256.0).trunc_i32().to_u32()
+            tex[k] = blend(tex[k], rgb8, a)
+            j += 1
+        }
+        i += 1
+    }
+}
+
+fn spray(mut tex: [u32], mut seed: u32, origin: vec2, span: vec2, color: vec3) {
+    stroke(mut tex, origin, origin + span, 3.5, 0.9, color * 0.70)
+    let n = (span.len() * 0.87 + 3.0).trunc_i32().to_usize()
+    for i in 0usize..n {
+        let t = i.to_f32() / n.to_f32()
+        let dir = span * (0.24 + 0.09 * vary(mut seed))
+        let lateral = vec2(-span.y, span.x) * vary(mut seed) * (0.37 - 0.23 * t)
+        let a = origin + span * t
+        let light = 0.65 + 0.47 * t + 0.40 * vary(mut seed)
+        stroke(mut tex, a, a + dir + lateral, 2.3, 0.2, color * light)
+    }
+}
+
+fn limb(mut tex: [u32], mut seed: u32, root: vec2, span: vec2, sag: f32, scale: f32, color: vec3) {
+    let n = (span.len() * 0.12 + 5.0).trunc_i32().to_usize()
+    let mut prev = root
+    for j in 1usize..n + 1usize {
+        let t = j.to_f32() / n.to_f32()
+        let p = root + span * t + vec2(0.0, sag * t * (1.0 - t) + vary(mut seed) * 1.5)
+        let width = 1.0 + scale * (1.0 - t) * 3.0
+        stroke(mut tex, prev, p, width, width, vec3(63.0, 48.0, 37.0))
+        prev = p
+        if t < 0.1 {
+            continue
+        }
+        let size = scale * (1.45 - t * 0.82) * (0.9 + 0.42 * vary(mut seed))
+        let side = if span.x < 0.0 {
+            -1.0
+        } else {
+            1.0
+        }
+        let up = if j % 3usize == 0usize {
+            -1.0
+        } else {
+            1.0
+        }
+        let delta = vec2((26.0 + 27.0 * vary(mut seed)) * side, (21.0 + 13.0 * vary(mut seed)) * up) * size
+        let shade = 0.69 + t * 0.42 - up * 0.17 + vary(mut seed) * 0.18
+        stroke(mut tex, p, p + delta, 2.4, 0.9, color * 0.47)
+        for k in 0usize..5usize {
+            let u = k.to_f32() * 0.2
+            let tip = vec2(side * (11.0 + 13.0 * vary(mut seed)), up * 7.0 + 14.0 * vary(mut seed)) * (size + 0.25)
+            spray(mut tex, mut seed, p + delta * u, tip, color * (shade + u * 0.12))
+        }
+    }
+}
+
+fn conifer(mut tex: [u32], mut seed: u32, species: i32) {
+    let fir = species == 0
+    let green = if fir {
+        vec3(71.0, 92.0, 54.0)
+    } else {
+        vec3(65.0, 89.0, 75.0)
+    }
+    let lean = if fir {
+        31.0
+    } else {
+        -18.0
+    }
+    let root = vec2(512.0, 1024.0)
+    let axis = vec2(lean, -1001.0)
+    stroke(mut tex, root, root + axis, 41.0, 1.8, vec3(57.0, 42.0, 35.0))
+    for i in 0usize..55usize {
+        let p = root + vec2(19.0 * vary(mut seed), 0.0)
+        let q = root + axis * (0.29 + random(mut seed) * 0.65)
+        stroke(mut tex, p, q, random(mut seed) * 3.0, 1.0, vec3(86.0, 67.0, 46.0) * (0.74 + 0.39 * vary(mut seed)))
+    }
+    let mut bark = 482062u32
+    for i in 0usize..700usize {
+        let t = random(mut bark) * 0.45
+        let p = root + axis * t + vec2(20.0 * (1.0 - t) * vary(mut bark), 0.0)
+        let q = p + vec2(vary(mut bark) * 1.9, -14.0 * random(mut bark))
+        stroke(mut tex, p, q, 2.7, 0.5, vec3(78.0, 62.0, 47.0) * (1.0 + 0.62 * vary(mut bark)))
+    }
+    let mut h = 0.05
+    while h < 1.0 {
+        let tier = 1.0 - h
+        let spread = if fir {
+            0.6 * tier + 0.4 * sqrt(tier)
+        } else {
+            sqrt(tier)
+        }
+        let breadth = min(spread, 2.55 * tier) * (443.0 + 43.0 * vary(mut seed))
+        let scale = min(0.27 + 0.79 * sqrt(tier), tier * 7.8 + 0.16)
+        let bare = h < if fir {
+            0.18
+        } else {
+            0.095
+        }
+        for i in 0usize..5usize {
+            let side = if i % 2usize == 0usize {
+                -1.0
+            } else {
+                1.0
+            }
+            let reach = if i == 1usize || i == 2usize {
+                1.0
+            } else {
+                random(mut seed) * 0.62
+            }
+            let length = breadth * reach * (0.89 + 0.13 * vary(mut seed))
+            let rise = if fir {
+                64.0
+            } else {
+                91.0
+            } * tier - 23.0
+            let slope = (rise + 23.0 * vary(mut seed)) * (0.77 + random(mut seed) * 0.35) * min(1.0, tier * 9.0)
+            let p = root + axis * h + vec2(0.0, vary(mut seed) * scale * 11.0)
+            let span = vec2(side * length, slope)
+            if bare {
+                if random(mut seed) < 0.52 {
+                    continue
+                }
+                let tip = p + span * random(mut seed) * 0.52
+                stroke(mut tex, p, tip, 4.0, 0.8, vec3(66.0, 54.0, 41.0))
+                stroke(mut tex, tip, tip + vec2(25.0 * side, 12.0 * vary(mut seed)), 1.7, 0.4, vec3(95.0, 84.0, 63.0))
+                continue
+            }
+            let sag = if fir {
+                84.0
+            } else {
+                111.0
+            }
+            let light = 0.57 + h * 0.24 + reach * 0.29 + vary(mut seed) * 0.23
+            let growth = vec3(11.0, 8.0, -3.0) * (h * reach)
+            limb(mut tex, mut seed, p, span, sag * scale, scale, (green + growth) * light)
+        }
+        // Limbs reaching toward the viewer hide the leader between whorls.
+        if !bare {
+            let p = root + axis * h
+            let delta = vec2(vary(mut seed) * 28.0, 27.0 + 16.0 * vary(mut seed)) * scale
+            let tint = green * (0.91 + vary(mut seed) * 0.28)
+            limb(mut tex, mut seed, p, delta, 10.0, scale, tint)
+            let side = vec2(scale * 36.0, 0.0)
+            limb(mut tex, mut bark, p - side, delta + side * 2.0, 33.0, scale, tint * 1.12)
+        }
+        h += if fir {
+            0.033
+        } else {
+            0.025
+        } * scale * (1.0 + 0.32 * vary(mut seed))
+    }
+    spray(mut tex, mut seed, root + axis * 0.978, vec2(0.0, -32.0), green * 1.25)
+}
+
+// Close boughs resolve individual needles. Stretching the tile by 2.35
+// restores their relative lengths in the two axes.
+fn needles(mut tex: [u32], mut seed: u32, p: vec2, d: vec2, tint: vec3) {
+    stroke(mut tex, p, p + d, 2.0, 1.3, tint * 0.68)
+    let along = vec2(d.x * 2.35, d.y).normalize()
+    let normal = vec2(-along.y, along.x)
+    for i in 0usize..37usize {
+        let t = i.to_f32() / 37.0
+        let a = p + d * t
+        let side = vary(mut seed)
+        let s = 11.0 + random(mut seed) * 15.0
+        let v = along * (0.65 + t * 0.47) + normal * (1.28 - t * 0.36) * side
+        let tip = a + vec2(v.x / 2.35, v.y) * s
+        let color = tint * (0.83 + t * 0.31 - v.y * 0.18 + vary(mut seed) * 0.34)
+        let weathered = side > 0.925 && t < 0.48
+        let pigment = if weathered {
+            color * vec3(1.54, 0.91, 0.64)
+        } else {
+            color
+        }
+        stroke(mut tex, a, tip, 2.05, 0.16, pigment)
+        if v.y < -0.42 {
+            let sun = pigment * vec3(1.43, 1.26, 1.07)
+            stroke(mut tex, a + (tip - a) * 0.46, tip, 0.93, 0.2, sun)
+        }
+    }
+}
+
+fn bough(mut tex: [u32], mut seed: u32) {
+    let mut prev = vec2(0.0, 512.0)
+    let woody = vec3(80.0, 62.0, 47.0)
+    let mut foreground = 19833u32
+    for i in 1usize..41usize {
+        let t = i.to_f32() / 40.0
+        let root = vec2(t * 978.0, 512.0 + t * (399.0 - 502.0 * t) + 6.0 * vary(mut seed))
+        let width = 34.0 * (1.0 - t) + 3.0
+        stroke(mut tex, prev, root, width + 1.0, width, woody * (0.86 + 0.14 * vary(mut seed)))
+        stroke(mut tex, prev - vec2(0.0, width * 0.32), root - vec2(0.0, width * 0.32), width * 0.16, width * 0.16, woody * 1.31)
+        for j in 0usize..13usize {
+            let v = (root - prev) * random(mut foreground)
+            let a = prev + v + vec2(0.0, vary(mut foreground) * width * 0.42)
+            let b = a + (root - prev) * random(mut foreground) * 0.68
+            stroke(mut tex, a, b, 2.9, 0.6, woody * (0.83 + 0.65 * vary(mut foreground)))
+        }
+        prev = root
+        if i < 4usize {
+            continue
+        }
+        let sign = if i % 2usize == 0usize {
+            1.0
+        } else {
+            -1.0
+        }
+        let size = min(1.0, (1.0 - t) * 2.6)
+        let r = random(mut seed)
+        let delta = vec2(170.0 + 80.0 * vary(mut seed), sign * (80.0 + r * 249.0) - 80.0) * size
+        let tint = vec3(68.0, 91.0, 51.0) * (0.83 + 0.24 * vary(mut seed) + 0.19 * r)
+        let mut node = root
+        let count = (size * 14.0 + 3.0).trunc_i32().to_usize()
+        for j in 1usize..count + 1usize {
+            let u = j.to_f32() / count.to_f32()
+            let joint = root + delta * u + vec2(0.0, 294.0 * size * u * (1.0 - u) + 5.0 * vary(mut seed))
+            stroke(mut tex, node, joint, 7.0 - 5.0 * u, 6.0 - 5.0 * u, woody * 0.72)
+            node = joint
+            let length = vec2(49.0 + 36.0 * vary(mut seed), sign * 47.0 + vary(mut seed) * 128.0) * (1.28 - 0.69 * u) * (0.11 + size)
+            let color = tint * (0.7 + u * 0.36 + 0.20 * vary(mut seed))
+            stroke(mut tex, joint, joint + length, 2.7, 1.5, color * 0.58)
+            for k in 0usize..8usize {
+                let a = joint + length * (k.to_f32() / 8.0)
+                let d = length * 0.23 + vec2(14.0 + 17.0 * vary(mut seed), 39.0 * vary(mut seed) + 10.0)
+                needles(mut tex, mut seed, a, d, color * (0.74 + k.to_f32() * 0.074))
+            }
+        }
+        if i < 8usize || i % 3usize == 1usize {
+            continue
+        }
+        let v = vec2(-106.0, 142.0 * vary(mut foreground) - 38.0)
+        let hue = vec3(74.0, 94.0, 49.0) * (1.0 + 0.27 * vary(mut foreground))
+        stroke(mut tex, root + v, root, 1.0, 4.1, hue * 0.55)
+        for j in 0usize..24usize {
+            let s = j.to_f32() / 24.0
+            let p = root + v * s
+            let d = vec2(10.0 - 29.0 * s + vary(mut foreground) * 26.0, 62.0 * vary(mut foreground) + 8.0)
+            needles(mut tex, mut foreground, p, d, hue * (0.71 + s * 0.43))
+        }
+    }
+}
+
+fn perpendicular(d: vec2) -> vec2 {
+    vec2(-d.y, d.x)
+}
+
+// Evaluate curvature and veins in the coordinate system of each leaf.
+// Petals share the same geometry with a rounder end and softer grooves.
+fn blade(mut tex: [u32], p: vec2, d: vec2, width: f32, tint: vec3, roundness: f32) {
+    let along = d * (1.0 / dot(d, d))
+    let side = perpendicular(d).normalize()
+    let pad = width * 0.72 + 1.0
+    let x0 = max(0.0, p.x + min(d.x, 0.0) - abs(side.x) * pad).trunc_i32()
+    let x1 = min(1024.0, p.x + max(d.x, 0.0) + abs(side.x) * pad + 1.0).trunc_i32()
+    let y0 = max(0.0, p.y + min(d.y, 0.0) - abs(side.y) * pad).trunc_i32()
+    let y1 = min(1024.0, p.y + max(d.y, 0.0) + abs(side.y) * pad + 1.0).trunc_i32()
+    let mut y = y0
+    while y < y1 {
+        let mut x = x0
+        while x < x1 {
+            let v = vec2(x.to_f32() + 0.5, y.to_f32() + 0.5) - p
+            let u = dot(v, along)
+            let curve = 4.0 * u * (1.0 - u)
+            let r = 0.5 * width * (curve + roundness * (sqrt(max(curve, 0.0)) - curve))
+            let h = dot(v, side) - (0.31 - 0.46 * roundness) * r
+            let edge = r - abs(h)
+            if edge > -0.5 && curve > 0.0 {
+                let k = (y * 1024 + x).to_usize()
+                let rib = max(0.0, 1.0 - abs(h))
+                let f = 6.0 * u - abs(h) / width * 1.8
+                let vein = max(0.0, 1.0 - abs(f - f.floor() - 0.5) * 9.0)
+                let hash = k.to_u32().wrapping_mul(1574329181u32)
+                let grain = (hash ^ hash >> 13u32).wrapping_mul(2654435769u32)
+                let noise = (grain >> 27u32).to_f32() * 0.003
+                let l = 0.65 + 0.41 * u + noise
+                let fold = 0.28 * rib + 0.12 * vein - 0.82 * h / width - 0.39 * h * h / (width * width)
+                let rim = max(0.0, 1.0 - abs(edge) * 0.58)
+                let petal = roundness * (0.13 * u + 0.07 * rib - 0.06 * vein - 0.118)
+                let color = tint * (l + fold * (1.0 - 0.71 * roundness) + rim * 0.14 + petal)
+                let alpha = min(256.0, (edge + 0.5) * 256.0).trunc_i32().to_u32()
+                tex[k] = blend(tex[k], pack(color), alpha)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn leaf(mut tex: [u32], p: vec2, d: vec2, width: f32, tint: vec3) {
+    blade(mut tex, p, d, width, tint, 0.0)
+}
+
+fn shrub(mut tex: [u32], mut seed: u32) {
+    for i in 0usize..25usize {
+        let layer = i.to_f32() / 25.0
+        let side = vary(mut seed)
+        let height = sqrt(1.0 - side * side * 0.87) * (809.0 + 112.0 * vary(mut seed)) * (1.0 - 0.57 * layer * layer)
+        let p = vec2(512.0 + vary(mut seed) * 72.0, 1028.0)
+        let delta = vec2(512.0 + 336.0 * side - p.x, -height)
+        let bend = vec2(99.0 * vary(mut seed), 122.0)
+        let mut last = p
+        let woody = vec3(79.0, 58.0, 38.0)
+        let leaves = vec3(84.0 + 15.0 * vary(mut seed), 105.0, 54.0) * (1.0 + 0.17 * vary(mut seed))
+        for j in 1usize..15usize {
+            let t = j.to_f32() / 14.0
+            let joint = p + delta * t + bend * (t * (1.0 - t)) + vec2(vary(mut seed), vary(mut seed)) * 6.2
+            let radius = 12.0 - 10.0 * t
+            stroke(mut tex, last, joint, radius + 1.0, radius, woody)
+            stroke(mut tex, last - vec2(radius * 0.33, 0.0), joint - vec2(radius * 0.33, 0.0), radius * 0.2, radius * 0.2, woody * 1.44)
+            last = joint
+            if j < 3usize {
+                continue
+            }
+            let s = if j % 2usize == 0usize {
+                -1.0
+            } else {
+                1.0
+            }
+            let span = vec2(s * (31.0 + random(mut seed) * 97.0), -71.0 + vary(mut seed) * 68.0)
+            let light = leaves * (0.71 - joint.y * 0.00035 + t * 0.48 + vary(mut seed) * 0.21)
+            stroke(mut tex, joint, joint + span, 3.4, 1.5, woody)
+            for k in 0usize..14usize {
+                let u = k.to_f32() / 14.0
+                let a = joint + span * u
+                let direction = vec2(s * 0.51 + vary(mut seed), vary(mut seed) - 0.38).normalize()
+                let len = 43.0 + vary(mut seed) * 19.0
+                let color = light * (0.81 + u * 0.33 + 0.26 * vary(mut seed) - direction.y * 0.15)
+                leaf(mut tex, a, direction * len, len * (0.42 + 0.16 * vary(mut seed)), color)
+            }
+        }
+    }
+}
+
+// A sunlit spray of round leaves, carried by the last four forks of a
+// woody stem. Draw the inside shoots first so the outer ones catch light.
+fn aspen(mut tex: [u32], mut seed: u32) {
+    let wood = vec3(102.0, 73.0, 44.0)
+    for i in 0usize..17usize {
+        let angle = vary(mut seed) * 1.12
+        let bearing = vec2(angle.sin() * 0.58, -angle.cos())
+        let side = vec2(-bearing.y, bearing.x)
+        let span = 579.0 + random(mut seed) * 309.0
+        let foot = vec2(512.0, 1028.0)
+        let knee = foot + (bearing + side * vary(mut seed) * 0.17) * (span * 0.44)
+        let top = foot + bearing * span
+        stroke(mut tex, foot, knee, 7.0, 3.5, wood)
+        stroke(mut tex, knee, top, 3.5, 1.2, wood * 1.21)
+        let sun = 0.78 + 0.15 * vary(mut seed)
+        for j in 0usize..16usize {
+            let t = j.to_f32() / 16.0
+            let root = knee + (top - knee) * t
+            let dir = if j % 2usize == 0usize {
+                1.0
+            } else {
+                -1.0
+            }
+            let branch = (side * dir * 0.74 + bearing * (0.48 + vary(mut seed) * 0.46)) * (58.0 + random(mut seed) * 121.0) * (1.0 - t * 0.42)
+            stroke(mut tex, root, root + branch, 2.6, 0.82, wood)
+            for k in 0usize..17usize {
+                let u = random(mut seed)
+                let start = root + branch * u
+                let a = 6.283185 * random(mut seed)
+                let tip = vec2(a.cos(), a.sin() * 0.84 + 0.18) * (23.0 + random(mut seed) * 36.0)
+                let color = vec3(222.0, 166.0 + 46.0 * vary(mut seed), 36.0) * (sun + 0.31 * t + 0.31 * vary(mut seed) - 0.27 * (1.0 - u))
+                stroke(mut tex, start, start + tip * 0.44, 1.8, 1.0, wood)
+                let base = start + tip * 0.36
+                leaf(mut tex, base, tip, tip.len() * (0.55 + 0.34 * random(mut seed)), color)
+                stroke(mut tex, base, base + tip * 0.86, 1.3, 0.3, color * 1.41)
+            }
+        }
+    }
+}
+
+fn panicle(mut tex: [u32], mut seed: u32, p: vec2, d: vec2, tint: vec3) {
+    let axis = d.normalize()
+    let side = perpendicular(axis)
+    stroke(mut tex, p, p + d, 2.2, 0.4, tint * 0.81)
+    for i in 0usize..28usize {
+        let t = i.to_f32() / 28.0
+        let a = p + d * t
+        let b = a + axis * (21.0 + 12.0 * vary(mut seed)) + side * (32.0 * (1.1 - t) * vary(mut seed))
+        stroke(mut tex, a, b, 1.5, 0.7, tint * 0.92)
+        let color = tint * (1.0 + 0.28 * vary(mut seed))
+        let tip = b + axis * (14.0 + 5.0 * vary(mut seed))
+        stroke(mut tex, b, tip, 3.4, 0.8, color)
+        stroke(mut tex, b, tip + axis * 11.0, 1.2, 0.5, color * 1.22)
+    }
+}
+
+fn grass(mut tex: [u32], mut seed: u32) {
+    for i in 0usize..198usize {
+        let root = vec2(512.0 + vary(mut seed) * 99.0, 1028.0)
+        let side = vary(mut seed)
+        let flowering = i % 23usize == 0usize
+        let length = if flowering {
+            774.0 + 115.0 * vary(mut seed)
+        } else {
+            542.0 + 214.0 * vary(mut seed)
+        }
+        let height = length * (1.0 - side * side * 0.39)
+        let reach = side * (297.0 + 95.0 * vary(mut seed))
+        let bend = vec2(-reach * 0.78 + 94.0 * vary(mut seed), -length * (0.23 + side * side * 0.71))
+        let width = if flowering {
+            4.4
+        } else {
+            9.5 + 5.5 * vary(mut seed)
+        }
+        let green = vec3(113.0 + vary(mut seed) * 27.0, 129.0, 59.0)
+        let tint = if flowering {
+            vec3(168.0, 151.0, 76.0)
+        } else {
+            green
+        } * (0.94 + 0.29 * vary(mut seed))
+        let mut last = root
+        let mut radius = width
+        let mut dir = vec2(0.0, -1.0)
+        for j in 1usize..13usize {
+            let t = j.to_f32() / 12.0
+            let p = root + vec2(reach, -height) * t + bend * (t * (1.0 - t))
+            let r = if flowering {
+                4.4 - 2.0 * t
+            } else {
+                width * (1.0 - t * t)
+            }
+            // The upper blade rolls over and exposes the paler underside.
+            let roll = t * t * (0.5 + 0.5 * side)
+            let color = tint * (0.33 + 0.84 * t) + vec3(37.0, 26.0, 16.0) * roll
+            dir = p - last
+            stroke(mut tex, last, p, radius, r, color * 0.87)
+            stroke(mut tex, last - vec2(radius * 0.23, 0.0), p - vec2(r * 0.23, 0.0), radius * 0.48, r * 0.48, color * 1.18)
+            stroke(mut tex, last, p, 1.0, 1.0, color * 1.36)
+            last = p
+            radius = r
+        }
+        if flowering {
+            let d = dir.normalize() * (127.0 + vary(mut seed) * 33.0)
+            panicle(mut tex, mut seed, last, d, tint * 1.14)
+        }
+    }
+}
+
+fn petal(mut tex: [u32], p: vec2, d: vec2, width: f32, tint: vec3) {
+    blade(mut tex, p, d, width, tint, 0.91)
+}
+
+fn daisy(mut tex: [u32], mut seed: u32, center: vec2, size: f32) {
+    let tilt = 0.59 + 0.35 * vary(mut seed)
+    let slope = vary(mut seed) * 0.46
+    for j in 0usize..26usize {
+        let angle = 2.40 * j.to_f32() + 0.045 * vary(mut seed)
+        let ray = vec2(angle.cos(), angle.sin())
+        let dir = vec2(ray.x, ray.y * tilt + ray.x * slope)
+        let length = (60.0 + 9.0 * vary(mut seed)) * size
+        let white = vec3(237.0, 232.0, 223.0) * (0.91 + 0.114 * vary(mut seed) - 0.13 * ray.y)
+        let a = center + dir * (11.0 * size)
+        petal(mut tex, a, dir * length, 11.1 * size, white)
+    }
+    for j in 0usize..480usize {
+        let r = sqrt(1.0 - j.to_f32() / 480.0)
+        let angle = j.to_f32() * 2.39996
+        let d = vec2(r * angle.cos(), r * angle.sin())
+        let p = center + vec2(d.x, d.y * tilt + d.x * slope) * (24.0 * size)
+        let amber = vec3(250.0, 178.0, 31.0) * (1.22 - 0.43 * r * r - d.y * 0.27 + vary(mut seed) * 0.21)
+        stroke(mut tex, p, p - vec2(0.0, 3.7 * size), 3.7 * size, 2.5 * size, amber)
+    }
+}
+
+fn lupine(mut tex: [u32], mut seed: u32, base: vec2, d: vec2, size: f32) {
+    stroke(mut tex, base, base + d, 9.0 * size, 2.4 * size, vec3(94.0, 114.0, 51.0))
+    let tint = vec3(122.0 + vary(mut seed) * 32.0, 114.0, 197.0) * (1.0 + vary(mut seed) * 0.16)
+    for i in 0usize..16usize {
+        let t = i.to_f32() / 16.0
+        let root = base + d * t + vec2(3.6, 3.1) * vary(mut seed)
+        let scale = size * (0.84 - 0.59 * t * t)
+        for j in 0usize..4usize {
+            let angle = j.to_f32() * 1.57 + i.to_f32() * 2.4
+            let landing = angle.cos()
+            let a = root + vec2(landing * 12.0, angle.sin() * 6.5) * scale
+            let b = a + vec2(landing * (36.0 + 7.0 * vary(mut seed)), -13.0 - 6.0 * t) * scale
+            let color = tint * (0.76 + t * 0.44 + vary(mut seed) * 0.16 - 0.14 * angle.sin())
+            stroke(mut tex, root, a, 3.7, 2.5, color * 0.65)
+            petal(mut tex, a, b - a, 21.0 * scale, color)
+            petal(mut tex, b - vec2(landing * 13.0, 0.0) * scale, vec2(landing * 4.0, -23.0) * scale, 16.0 * scale, color * 1.28)
+            petal(mut tex, b - vec2(landing * 16.0, 4.0) * scale, vec2(landing * 8.0, -9.0) * scale, 9.0 * scale, vec3(233.0, 211.0, 234.0))
+        }
+    }
+}
+
+fn flowers(mut tex: [u32], mut seed: u32, species: i32) {
+    let blue = species == 5
+    let count = if blue {
+        6usize
+    } else {
+        13usize
+    }
+    for i in 0usize..count {
+        let order = i * 5usize % count
+        let side = 2.0 * order.to_f32() / (count - 1usize).to_f32() - 1.0
+        let root = vec2(512.0 + vary(mut seed) * 76.0, 1028.0)
+        let h = 961.0 - 239.0 * side * side - random(mut seed) * 256.0
+        let tallest = if blue {
+            994.0
+        } else {
+            927.0
+        }
+        let height = if order == count / 2usize {
+            tallest
+        } else {
+            h
+        }
+        let d = vec2(512.0 - root.x + side * 370.0 + vary(mut seed) * 41.0, -height)
+        let bend = vec2(vary(mut seed) * 144.0 + d.x * 0.66, 41.0)
+        let size = 1.0 + vary(mut seed) * 0.20
+        let tint = vec3(82.0, 113.0, 57.0) * (1.0 + vary(mut seed) * 0.25)
+        let mut last = root
+        let n = if blue {
+            8usize
+        } else {
+            14usize
+        }
+        for j in 1usize..n + 1usize {
+            let t = j.to_f32() / 14.0
+            let p = root + d * t + bend * (t * (1.0 - t))
+            let width = if blue {
+                10.0
+            } else {
+                7.0
+            } * (1.0 - 0.44 * t)
+            let color = tint * (0.58 + 0.72 * t)
+            stroke(mut tex, last, p, width + 0.4, width, color)
+            stroke(mut tex, last - vec2(width * 0.20, 0.0), p - vec2(width * 0.20, 0.0), width * 0.31, width * 0.31, color * 1.38)
+            last = p
+            if j > 7usize {
+                continue
+            }
+            let flip = if j % 2usize == 0usize {
+                1.0
+            } else {
+                -1.0
+            }
+            let a = vec2(flip * (75.0 + 32.0 * vary(mut seed)), -45.0 + vary(mut seed) * 52.0)
+            if blue {
+                let hub = p + a * 0.67
+                stroke(mut tex, p, hub, 3.1, 2.1, color)
+                for k in 0usize..9usize {
+                    let angle = k.to_f32() * 0.698 + 0.18 * vary(mut seed)
+                    let v = vec2(angle.cos(), angle.sin() * 0.61 - 0.24)
+                    let length = 74.0 + vary(mut seed) * 17.0
+                    let shade = color * (1.04 + vary(mut seed) * 0.22 - v.y * 0.25)
+                    leaf(mut tex, hub, v * length, 16.0, shade)
+                }
+            } else {
+                leaf(mut tex, p, a, 22.0 + vary(mut seed) * 7.0, color)
+            }
+        }
+        if blue {
+            lupine(mut tex, mut seed, last, root + d - last, size)
+        } else {
+            daisy(mut tex, mut seed, last, size)
+        }
+    }
+}
+
+/// One 1024 by 1024 RGBA8 tile with the top row first. Trees and clumps
+/// stand on the bottom center. A bough attaches at the left edge halfway up.
+@export("paint")
+@no_alloc
+pub fn paint(mut pixels: [u32], id: i32) {
+    for i in 0usize..pixels.len() {
+        pixels[i] = 0u32
+    }
+    let mut seed = 9846472u32 + id.to_u32()
+    match id {
+        0 | 1 => conifer(mut pixels, mut seed, id),
+        2 => bough(mut pixels, mut seed),
+        3 => shrub(mut pixels, mut seed),
+        4 => grass(mut pixels, mut seed),
+        5 | 6 => flowers(mut pixels, mut seed, id),
+        7 => aspen(mut pixels, mut seed),
+        _ => {},
+    }
+}

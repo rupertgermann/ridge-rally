@@ -1,0 +1,56 @@
+//! Brown hare, sitting tall. Every segment of the hind leg is longer than
+//! its fellow in front, so at rest the leg folds flat and the back arches.
+
+use crate.{
+    Plan,
+    blank,
+    quadruped,
+    pair,
+    face,
+    tail,
+    zone,
+    PELVIS,
+    LOIN,
+    CHEST,
+    NECK,
+    NAPE,
+    POLL,
+    HEAD,
+    JAW,
+    BELLY,
+    THROAT,
+}
+
+pub fn hare() -> Plan {
+    let mut p = blank()
+    quadruped(mut p)
+    p.joint[PELVIS] = vec3(-0.135, 0.183, 0.0)
+    p.joint[LOIN] = vec3(-0.075, 0.212, 0.0)
+    p.joint[CHEST] = vec3(0.0, 0.205, 0.0)
+    p.joint[NECK] = vec3(0.082, 0.198, 0.0)
+    p.joint[NAPE] = vec3(0.11, 0.218, 0.0)
+    p.joint[POLL] = vec3(0.135, 0.248, 0.0)
+    p.joint[HEAD] = vec3(0.15, 0.274, 0.0)
+    p.joint[JAW] = vec3(0.172, 0.264, 0.0)
+    p.nose = vec3(0.256, 0.248, 0.0)
+    face(mut p, vec3(0.198, 0.273, 0.0148), vec3(0.3, 0.1, 1.0), 0.15, vec3(0.158, 0.292, 0.012))
+    tail(mut p, vec3(-0.19, 0.15, 0.0), vec3(-0.0125, -0.0105, 0.0))
+    // Scapula 7.5 cm, humerus 8, radius 10.5. Femur 11, tibia 14 and a hind
+    // foot of 14 from heel to toe.
+    pair(mut p, true, [vec3(0.046, 0.212, 0.02), vec3(0.112, 0.178, 0.034), vec3(0.05, 0.134, 0.034), vec3(0.07, 0.034, 0.027), vec3(0.086, 0.012, 0.027)], vec3(0.104, 0.0, 0.027))
+    pair(mut p, false, [vec3(-0.125, 0.18, 0.018), vec3(-0.142, 0.156, 0.034), vec3(-0.045, 0.106, 0.05), vec3(-0.164, 0.026, 0.043), vec3(-0.076, 0.013, 0.045)], vec3(-0.045, 0.0, 0.046))
+    p.joint[BELLY] = vec3(-0.04, 0.14, 0.0)
+    p.joint[THROAT] = vec3(0.13, 0.215, 0.0)
+    p.walk = 0.6
+    p.trot = 1.8
+    p.gallop = 13.0
+    p.height = 0.225
+    p.reach = 0.22
+    p.tip = 0.012
+    p.girth = 0.055
+    zone(mut p, CHEST, vec3(-0.01, 0.172, 0.0), vec3(0.085, 0.172, 0.0), 0.054, 1.4)
+    zone(mut p, PELVIS, vec3(-0.15, 0.145, 0.0), vec3(-0.07, 0.165, 0.0), 0.062, 1.2)
+    zone(mut p, NAPE, vec3(0.1, 0.2, 0.0), vec3(0.14, 0.25, 0.0), 0.034, 1.4)
+    zone(mut p, HEAD, vec3(0.165, 0.27, 0.0), vec3(0.235, 0.252, 0.0), 0.028, 1.6)
+    p
+}

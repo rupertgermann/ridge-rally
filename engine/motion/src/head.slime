@@ -1,0 +1,164 @@
+//! Neck, head and face. The head hangs steady in the world while the body
+//! moves beneath it, the eyes lead it, and the ears keep their own counsel.
+
+use anatomy.{Plan, CHEST, NECK, POLL, HEAD, JAW, EAR_L, EYE_L, LID_L, slit}
+
+use crate.{Bone, Rig, Drive, turned, level, DEAD}
+
+use crate.acts.{keel, quiver}
+
+use crate.frame.{
+    slant,
+    pitch,
+    yaw,
+    roll,
+    spin,
+    hang,
+    ease,
+    follow,
+    swell,
+    wave,
+    chance,
+    event,
+    drift,
+    ramp,
+}
+
+use crate.gait.{Beat}
+
+use crate.nature.{Nature}
+
+use crate.neck.{SHARE, breathe, deepest, nose, stoop}
+
+/// Which way the point of interest lies: right and up from straight ahead.
+fn bearing(from: vec3, front: Bone, look: vec3, last: f32) -> vec2 {
+    let v = look - from
+    let flat = max(v.xz.len(), 0.05)
+    let side = atan2(dot(v, front.z), dot(v, front.x))
+    // Do not whip round when something passes directly behind.
+    let turn = if abs(side) > 2.6 {
+        abs(side) * if last < 0.0 {
+            -1.0
+        } else {
+            1.0
+        }
+    } else {
+        side
+    }
+    vec2(turn, atan2(v.y, flat))
+}
+
+pub fn carry(mut r: Rig, p: Plan, d: Drive, n: Nature, beat: Beat, h: [f32], dt: f32) {
+    let s = r.scale
+    let pose = r.pose
+    let limp = max(pose.limp, 0.0)
+    let heed = d.heed * (1.0 - limp)
+    let shiver = |lag: f32| quiver(d, pose.shake, p.height * s, lag)
+    let chest = r.bone[CHEST]
+    let ahead = vec3(chest.x.x, 0.0, chest.x.z)
+    let flat = ahead.normalize()
+    let up = vec3(0.0, 1.0, 0.0)
+    let rise = slant(chest.x.y)
+    let lean = slant(-chest.z.y / max(ahead.len(), 0.2))
+    let lean = if chest.y.y < 0.0 {
+        sign(lean) * 3.1415927 - lean
+    } else {
+        lean
+    }
+    let tilt = rise * mix(0.3, 1.0, limp)
+    let front = Bone { x: flat, y: up, z: cross(flat, up), p: vec3(0.0) }
+    let want = bearing(r.bone[HEAD].p, front, d.look, r.gaze.x)
+    let turn = clamp(want.x, -n.neck, n.neck)
+    let lift = clamp(want.y, -0.8, 0.7)
+    let near = ease(n.quick, dt)
+    follow(near, mut r.gaze.x, mut r.gazing.x, heed * (turn - pose.turn))
+    follow(near, mut r.gaze.y, mut r.gazing.y, heed * (0.75 * lift - pose.nod) * (1.0 - pose.muzzle))
+    let turn = pose.turn + r.gaze.x + r.leaning * 0.7
+    // The neck pumps with the forelegs and the head gives back what it gets.
+    let pump = r.gait.nod * (0.5 * (beat.cos.x + beat.cos.y) - abs(beat.cos.x * beat.cos.x - beat.sin.x * beat.sin.x) * 0.5) + beat.toss
+    let base = hang(chest, chest, (p.joint[NECK] - p.joint[CHEST]) * s)
+    let bed = level(r, h, r.muzzle.xz)
+    let below = if d.act == DEAD {
+        mix(bed, max(bed, -keel(p) * p.height * s), r.afloat)
+    } else {
+        bed
+    }
+    // A dead head lies along the ground beneath it.
+    let along = if limp > 0.0 {
+        let from = r.bone[HEAD].p.xz
+        limp * (1.0 - r.afloat) * atan2(bed - level(r, h, from), max((r.muzzle.xz - from).len(), 0.02))
+    } else {
+        0.0
+    }
+    // The living keep their mouths out of water, and drink from the top of it.
+    let floor = if r.under {
+        below
+    } else {
+        mix(max(below, 0.0), below, limp)
+    }
+    let nod = pose.nod + r.gaze.y - 0.6 * (pump - beat.toss) + along
+    let nod = mix(nod, max(nod, breathe(p)), ramp(0.3, 0.7, (floor - below) / (p.height * s)))
+    r.stoop = stoop(p, tilt, nod, lean.cos(), (floor - base.p.y) / s + pose.offer * p.height, r.stoop)
+    // Where the neck has gone as far as it can, the shoulders do the rest.
+    let short = base.p.y + r.bow + nose(p, tilt, deepest(p, tilt), nod, lean.cos()) * s - floor - pose.offer * p.height * s
+    let goal = clamp(short * pose.muzzle * (1.0 - limp) * (1.0 - r.down), 0.0, 0.25 * p.height * s)
+    r.bow += (goal - r.bow) * (1.0 - exp(-6.0 * dt))
+    let mut carried = pose.neck + 0.3 * heed * lift + pump
+    if floor > below {
+        carried = max(carried, stoop(p, tilt, nod, lean.cos(), (floor - base.p.y) / s + 0.1 * p.height, carried))
+    }
+    let bend = mix(carried, r.stoop, pose.muzzle)
+    let mut last = base
+    for i in 0usize..3usize {
+        let bone = roll(pitch(yaw(front, turn * (0.3 + 0.25 * i.to_f32())), tilt + bend * SHARE[i]), lean * mix(0.25, 1.0, limp) + pose.tilt * 0.3 * i.to_f32() + 0.4 * shiver(0.06 - 0.02 * i.to_f32()))
+        last = if i == 0usize {
+            Bone { p: base.p, ..bone }
+        } else {
+            hang(bone, last, (p.joint[NECK + i] - p.joint[NECK + i - 1usize]) * s)
+        }
+        r.bone[NECK + i] = last
+    }
+    let skull = roll(pitch(yaw(front, turn), nod), lean * mix(0.1, 1.0, limp) + pose.tilt + 0.65 * shiver(0.0))
+    let skull = hang(skull, last, (p.joint[HEAD] - p.joint[POLL]) * s)
+    r.bone[HEAD] = skull
+    r.muzzle = skull.p + turned(skull, p.nose - p.joint[HEAD]) * s
+    r.bone[JAW] = hang(yaw(pitch(skull, -pose.gape), pose.grind), skull, (p.joint[JAW] - p.joint[HEAD]) * s)
+    face(mut r, p, d, n, vec2(want.x - turn, lift - nod), dt)
+}
+
+/// `off` is how far to the right and above the nose the point of interest
+/// lies.
+fn face(mut r: Rig, p: Plan, d: Drive, n: Nature, off: vec2, dt: f32) {
+    let pose = r.pose
+    let alive = 1.0 - clamp(pose.limp, 0.0, 1.0)
+    let heed = d.heed * alive
+    let skull = r.bone[HEAD]
+    let s = r.scale
+    let age = r.age
+    // Eyes dart to what matters and otherwise from one thing to another.
+    let dart = ease(42.0, dt)
+    let idle = alive - heed
+    let wander = chance(d.seed.wrapping_add((age * 1.3).floor().trunc_i32().to_u32())) - 0.5
+    follow(dart, mut r.eyes.x, mut r.eyeing.x, clamp(off.x, -0.35, 0.35) * heed + 0.3 * wander * idle)
+    follow(dart, mut r.eyes.y, mut r.eyeing.y, clamp(off.y, -0.25, 0.25) * heed)
+    let blink = event(age, 4.2, 0.2, d.seed ^ 5u32)
+    let shut = max(pose.lids, alive * swell(0.0, 0.35, 0.45, 1.0, blink))
+    for side in 0usize..2usize {
+        let out = side.to_f32() * 2.0 - 1.0
+        let eye = hang(skull, skull, (p.joint[EYE_L + side] - p.joint[HEAD]) * s)
+        r.bone[EYE_L + side] = pitch(yaw(eye, r.eyes.x), r.eyes.y)
+        let (corner, _) = slit(p.gaze * vec3(1.0, 1.0, out), p.slant)
+        r.bone[LID_L + side] = spin(eye, corner * out, 1.3 * shut - 0.25 * r.eyes.y)
+        // An ear turns to what holds attention, or listens by itself.
+        let key = d.seed.wrapping_add(side.to_u32() * 977u32)
+        let listen = drift(age, 1.9, key) * idle * (1.0 - clamp(pose.ears, 0.0, 1.0))
+        let fly = event(age, 6.5, 0.45, key ^ 21u32)
+        let flick = alive * swell(0.0, 0.2, 0.6, 1.0, fly) * wave(fly * 4.5)
+        let swivel = out * (0.55 * listen + 0.25 * idle - 0.35 * heed) + clamp(off.x, -0.5, 0.5) * heed
+        let ears = ease(17.0, dt)
+        follow(ears, mut r.ears[side].x, mut r.earing[side].x, swivel + out * 0.5 * pose.ears)
+        follow(ears, mut r.ears[side].y, mut r.earing[side].y, pose.ears * 1.15 + 0.12 * listen)
+        let ear = hang(skull, skull, (p.joint[EAR_L + side] - p.joint[HEAD]) * s)
+        r.bone[EAR_L + side] = roll(pitch(yaw(ear, r.ears[side].x + 0.5 * flick), r.ears[side].y + 0.25 * flick), 0.6 * quiver(d, pose.shake, p.height * s, 0.04))
+    }
+}

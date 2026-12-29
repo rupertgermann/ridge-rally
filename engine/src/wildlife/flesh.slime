@@ -1,0 +1,140 @@
+//! Wounds, blood, death and what is left over for whoever finds it.
+
+use cues.{BLOW, LAST_BREATH}
+
+use motion.{FLINCH, DEAD, STRIKE}
+
+use sandbox.{Game}
+
+use crate.wildlife.being.{Wild, Mode, TARGETS, alive, body, busy, enter, halt, perform, whereabouts}
+
+use crate.wildlife.species.{temper}
+
+use crate.wildlife.terrain.{glimpse}
+
+use crate.wildlife.voice.{cry, fall, utter}
+
+/// Seconds a carcass lasts when nobody finishes it.
+pub const ROTS: f32 = 1500.0
+
+// Carry a point on the hide back to the resting body, where the renderer
+// keeps its wounds.
+fn gash(w: Wild, i: usize, at: vec3) -> vec3 {
+    let mut nearest = 1000.0
+    let mut hit = w.targets[i * TARGETS]
+    for k in i * TARGETS..(i + 1usize) * TARGETS {
+        let t = w.targets[k]
+        let far = ((t.a + t.b) * 0.5 - at).len()
+        if t.radius > 0.0 && far < nearest {
+            nearest = far
+            hit = t
+        }
+    }
+    let d = at - hit.bone.p
+    hit.joint + vec3(dot(d, hit.bone.x), dot(d, hit.bone.y), dot(d, hit.bone.z)) / w.animals[i].scale
+}
+
+/// The middle of the trunk, where a bite lands.
+pub fn flank(w: Wild, i: usize) -> vec3 {
+    w.animals[i].p + vec3(0.0, body(w, i).height * 0.72 * w.animals[i].scale, 0.0)
+}
+
+/// Hurt an animal. `blow` is the direction the weapon or the teeth travelled.
+pub fn harm(mut w: Wild, i: usize, force: f32, at: vec3, blow: vec3, by: i32) {
+    let mut a = w.animals[i]
+    if !alive(a) {
+        return
+    }
+    let t = temper(a.form)
+    let loss = force / (t.tough * a.scale * a.scale)
+    a.health = max(0.0, a.health - loss)
+    a.bleed = min(1.0, a.bleed + 1.2 * loss)
+    a.blood = 1.0
+    a.spread = min(0.22, a.spread + 0.05 + 0.1 * loss)
+    a.wound = gash(w, i, at)
+    a.blow = blow
+    a.push = blow.xz * min(4.5, 6.0 * loss)
+    a.fright = 1.3
+    a.rest = 0.0
+    a.threat = by
+    a.look = whereabouts(w, by)
+    a.trust = 0.0
+    a.wont = 0.0
+    a.speed *= 1.0 - 0.6 * min(1.0, loss)
+    // A scratch does not stop a heavy animal in the middle of its strike.
+    if loss > 0.1 && !(a.act == STRIKE && busy(a) && loss < 0.3) {
+        perform(mut a, FLINCH, 0.36)
+        a.hold = 0.22
+    }
+    w.animals[i] = a
+    utter(mut w, i, BLOW, 1.0)
+    if a.health <= 0.0 {
+        die(mut w, i)
+    } else {
+        utter(mut w, i, cry(a.form), 1.0)
+    }
+}
+
+fn die(mut w: Wild, i: usize) {
+    utter(mut w, i, LAST_BREATH, 1.0)
+    let mut a = w.animals[i]
+    let t = temper(a.form)
+    a.health = 0.0
+    a.meat = (t.rations * a.scale * a.scale).round()
+    a.stun = 0.0
+    a.bleed = 0.0
+    halt(mut a)
+    enter(mut a, Mode.Calm)
+    perform(mut a, DEAD, 0.0)
+    w.bands[a.band].loss += 1.0
+    w.animals[i] = a
+}
+
+/// Bleeding weakens an animal long after the blow and leaves it easy prey.
+pub fn bleed(mut w: Wild, i: usize, dt: f32) {
+    let mut a = w.animals[i]
+    a.blood = max(0.0, a.blood - dt / 260.0)
+    if a.bleed <= 0.0 {
+        a.health = min(1.0, a.health + dt / 700.0)
+        a.spread = max(0.0, a.spread - dt / 2600.0)
+        w.animals[i] = a
+        return
+    }
+    a.bleed = max(0.0, a.bleed - dt / 130.0)
+    a.blood = max(a.blood, a.bleed)
+    a.health -= a.bleed * dt * (0.0035 + 0.0055 * a.speed / body(w, i).gallop) / temper(a.form).tough
+    w.animals[i] = a
+    if a.health <= 0.0 {
+        die(mut w, i)
+    }
+}
+
+/// A carcass settles, feeds whoever comes and is gone in the end, though
+/// never before the player's eyes.
+pub fn moulder(mut w: Wild, g: Game, h: [f32], i: usize, dt: f32) {
+    let mut a = w.animals[i]
+    let before = a.clock
+    a.clock += dt
+    if before < 0.6 && a.clock >= 0.6 {
+        fall(mut w, g, h, i)
+    }
+    let gone = a.meat <= 0.0 && a.clock > 25.0 || a.clock > ROTS
+    if gone && !watched(w, h, a.p) {
+        a.form = 0
+    }
+    w.animals[i] = a
+}
+
+/// Whether the player is turned towards a place or right beside it.
+pub fn faced(w: Wild, p: vec3) -> bool {
+    let gap = p.xz - w.you.eye.xz
+    let far = gap.len()
+    far < 9.0 || dot(gap, w.host.facing) > 0.35 * far
+}
+
+/// Whether the player could see something at a place. Hills hide it, and so do
+/// a few trees.
+pub fn watched(w: Wild, h: [f32], p: vec3) -> bool {
+    let near = (p.xz - w.you.eye.xz).len() < 9.0
+    faced(w, p) && (near || glimpse(w.land, h, w.you.eye, p + vec3(0.0, 1.0, 0.0)) > 0.1)
+}

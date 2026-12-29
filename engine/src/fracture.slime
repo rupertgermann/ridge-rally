@@ -1,0 +1,599 @@
+//! Transient solids for the last few blows. Geometry is cut once, in the
+//! object's local coordinates. Only rigid transforms change during flight.
+
+use sandbox.{Block, Boulder, ROCK, ground, height}
+
+use crate.valley.{hash, ramp}
+
+pub const CHIP: i32 = 0
+
+pub const BANK: i32 = -1
+
+pub const TIMBER: i32 = -2
+
+pub const FALL_DURATION: f32 = 3.25
+
+@copy
+pub struct Strike {
+    pub point: vec3,
+    pub normal: vec3,
+    pub origin: vec3,
+    pub direction: vec3,
+    pub kind: i32,
+    pub category: i32,
+    pub tree: i32,
+    pub seed: u32,
+    pub time: f32,
+}
+
+@copy
+pub struct Piece {
+    pub center: vec3,
+    pub velocity: vec3,
+    pub axis: vec3,
+    pub spin: f32,
+    pub angle: f32,
+    pub radius: f32,
+    pub life: f32,
+    pub size: vec3,
+    pub material: f32,
+    pub tint: f32,
+    pub first: usize,
+    pub end: usize,
+}
+
+@copy
+pub struct Facet {
+    pub normal: vec3,
+    pub start: usize,
+    pub count: usize,
+    pub paint: f32,
+}
+
+pub struct Burst {
+    pub hit: Strike,
+    pub pieces: [Piece; 112],
+    pub count: usize,
+    pub faces: [Facet; 896],
+    pub corners: [vec3; 4608],
+    pub face_count: usize,
+    pub corner_count: usize,
+    pub until: f32,
+}
+
+// Intersect a convex face with n.p <= d. Both cells sharing a split use
+// the same bisector, so the exterior still fits together at time zero.
+fn clip(mut polygon: [vec3], count: usize, plane: vec4) -> usize {
+    let mut a = polygon[count - 1usize]
+    let mut da = dot(plane.xyz, a) - plane.w
+    let mut out = 0usize
+    let mut result = [vec3(0.0); 48]
+    for j in 0usize..count {
+        let b = polygon[j]
+        let db = dot(plane.xyz, b) - plane.w
+        if (da > 0.0) != (db > 0.0) {
+            result[out] = a + (b - a) * (da / (da - db))
+            out += 1usize
+        }
+        if db <= 0.0 {
+            result[out] = b
+            out += 1usize
+        }
+        a = b
+        da = db
+    }
+    for j in 0usize..out {
+        polygon[j] = result[j]
+    }
+    out
+}
+
+fn cut_face(mut b: Burst, planes: [vec4], index: usize, paint: f32) {
+    let n = planes[index].xyz
+    let axis = if abs(n.y) < 0.91 {
+        vec3(0.0, 1.0, 0.0)
+    } else {
+        vec3(1.0, 0.0, 0.0)
+    }
+    let center = n * planes[index].w
+    let u = cross(axis, n).normalize() * 3.5
+    let v = cross(n, u)
+    let mut poly = [vec3(0.0); 48]
+    poly[0] = center - u - v
+    poly[1] = center + u - v
+    poly[2] = center + u + v
+    poly[3] = center - u + v
+    let mut size = 4usize
+    for j in 0usize..planes.len() {
+        if j == index {
+            continue
+        }
+        size = clip(mut poly, size, planes[j])
+        if size < 3usize {
+            return
+        }
+    }
+    if b.face_count == b.faces.len() || b.corner_count + size > b.corners.len() {
+        return
+    }
+    b.faces[b.face_count] = Facet { normal: n, start: b.corner_count, count: size, paint }
+    b.face_count += 1usize
+    for j in 0usize..size {
+        b.corners[b.corner_count] = poly[j]
+        b.corner_count += 1usize
+    }
+}
+
+fn random(seed: u32) -> vec3 {
+    vec3(hash(seed), hash(seed + 1u32), hash(seed + 2u32))
+}
+
+fn scatter(seed: u32) -> vec3 {
+    (random(seed) - vec3(0.5)).normalize()
+}
+
+// A radial envelope preserves the curve of poles and logs. The boards of
+// the landing are one plank thick, even though their placement cell is 1 m.
+fn envelope(mut planes: [vec4], hit: Strike) -> usize {
+    let p = hit.origin
+    planes[0] = vec4(0.0, 1.0, 0.0, 0.5)
+    planes[1] = vec4(0.0, -1.0, 0.0, 0.5)
+    if hit.kind == 2 {
+        let post = (p.x == -8.0 || p.x == -5.0) && p.z <= -8.0 && p.z >= -20.0 && p.z.trunc_i32() % 4 == 0
+        let radius = if post {
+            0.193
+        } else {
+            0.434
+        }
+        for j in 0usize..12usize {
+            let a = j.to_f32() * 0.5235988
+            planes[j + 2usize] = vec4(a.cos(), 0.0, a.sin(), radius * 0.966)
+        }
+        return 14usize
+    }
+    if hit.kind == 3 && p.y == 0.0 && (p.x == -7.0 || p.x == -6.0) && p.z <= -8.0 && p.z >= -20.0 {
+        planes[1] = vec4(0.0, -1.0, 0.0, -0.414)
+    }
+    planes[2] = vec4(1.0, 0.0, 0.0, 0.5)
+    planes[3] = vec4(-1.0, 0.0, 0.0, 0.5)
+    planes[4] = vec4(0.0, 0.0, 1.0, 0.5)
+    planes[5] = vec4(0.0, 0.0, -1.0, 0.5)
+    6usize
+}
+
+// Recover the sloped cap, bevels and outer walls from the same ring
+// vertices used for ray hits. Keep the foot just under the ground.
+fn boulder_planes(mut planes: [vec4], rock: Boulder) -> usize {
+    let up = vec3(0.0, 1.0, 0.0)
+    let center = rock.center
+    let top = cross(rock.points[3] - rock.points[19], rock.points[11] - rock.points[27]).normalize()
+    let cap = top * sign(top.y)
+    planes[0] = vec4(cap, dot(cap, rock.points[32] - center))
+    planes[1] = vec4(-up, rock.size * 0.14)
+    for j in 0usize..8usize {
+        let k = j * 4usize
+        let next = (k + 4usize) % 32usize
+        let a = rock.points[k + 1usize] - center
+        let side = cross(up, rock.points[next + 1usize] - rock.points[k + 1usize]).normalize()
+        let normal = side * sign(dot(side, a))
+        planes[2usize + j] = vec4(normal, dot(normal, a))
+        let b = rock.points[k + 3usize] - center
+        let bevel = (normal + cap * 0.74).normalize()
+        planes[10usize + j] = vec4(bevel, dot(bevel, b))
+    }
+    18usize
+}
+
+fn split(mut b: Burst, mut planes: [vec4], outside: usize, size: f32) {
+    let hit = b.hit
+    let natural = hit.category == ROCK
+    let deck = planes[1].w < 0.0
+    let log = hit.kind == 2
+    let boards = hit.kind == 3
+    let brick = hit.kind == 6
+    let mut sites = [vec3(0.0); 27]
+    let count = if deck {
+        12usize
+    } else {
+        sites.len()
+    }
+    // Scale squared distances across the grain so that cracks travel
+    // farther along the fibres than they do through the growth rings.
+    let weights = if log {
+        vec3(1.0, 0.092, 1.0)
+    } else if boards {
+        vec3(0.12, 1.0, 1.0)
+    } else {
+        vec3(1.0)
+    }
+    let center = if natural {
+        hit.origin
+    } else {
+        hit.origin + vec3(0.5)
+    }
+    for i in 0usize..count {
+        let seed = hit.seed + i.to_u32() * 137u32
+        let jitter = random(seed) - vec3(0.5)
+        let index = vec3((i % 3usize).to_f32(), (i / 9usize).to_f32(), (i / 3usize % 3usize).to_f32())
+        let site = (index - vec3(1.0) + jitter * 0.91) / 3.0
+        sites[i] = if natural {
+            (site * vec3(1.4, 0.62, 1.4) + vec3(0.0, 0.17, 0.0)) * size
+        } else if deck {
+            vec3(site.x, 0.455 + jitter.y * 0.031, ((i / 3usize).to_f32() - 1.5 + jitter.z * 0.61) * 0.25)
+        } else if log {
+            site * vec3(0.74, 1.0, 0.74)
+        } else if brick {
+            let bond = if index.y == 1.0 {
+                0.0
+            } else {
+                0.149
+            }
+            (index - vec3(1.0) + jitter * 0.083) / 3.0 + vec3(bond, 0.0, bond)
+        } else {
+            site
+        }
+    }
+    for i in 0usize..count {
+        let seed = hit.seed + i.to_u32() * 137u32
+        let mut total = outside
+        for j in 0usize..count {
+            if i == j {
+                continue
+            }
+            let n = ((sites[j] - sites[i]) * weights).normalize()
+            planes[total] = vec4(n, dot(n, (sites[j] + sites[i]) * 0.5))
+            total += 1usize
+        }
+        let first = b.face_count
+        let start = b.corner_count
+        for j in 0usize..total {
+            let paint = if log && j >= 2usize && j < outside {
+                32.0
+            } else if log && j < 2usize {
+                26.0
+            } else if boards || log {
+                27.0
+            } else if hit.kind == 5 {
+                31.0
+            } else {
+                30.0
+            }
+            cut_face(mut b, planes[0usize..total], j, paint)
+        }
+        if first == b.face_count {
+            continue
+        }
+        let mut local = vec3(0.0)
+        for j in start..b.corner_count {
+            local += b.corners[j]
+        }
+        local = local / (b.corner_count - start).to_f32()
+        let pos = center + local
+        let diff = pos - hit.point
+        let force = 1.0 - ramp(0.0, 1.26, diff.len())
+        let out = local * vec3(3.66, 1.31, 3.66) + hit.normal * (force * 0.95) + scatter(seed + 7u32) * 0.94
+        let up = vec3(0.0, 0.82 + (0.61 + hash(seed + 8u32) * 1.65) * force, 0.0)
+        let extent = if deck {
+            0.048
+        } else {
+            0.132 * size
+        }
+        b.pieces[b.count] = Piece {
+            center: pos,
+            velocity: out + up,
+            axis: scatter(seed + 19u32),
+            spin: 2.1 + 8.3 * hash(seed + 24u32),
+            angle: 0.0,
+            radius: extent,
+            life: 1.02 + hash(seed + 5u32) * 0.57,
+            size: local,
+            material: 0.0,
+            tint: 0.73 + hash(seed + 4u32) * 0.58,
+            first,
+            end: b.face_count,
+        }
+        b.count += 1usize
+    }
+}
+
+// Break joined timber at the actual seams. Keep air gaps open between
+// legs and rails instead of splitting a full one-metre volume.
+fn board(mut b: Burst, at: vec3, half: vec3) {
+    let corners = [vec4(1.0, 0.0, 0.0, half.x), vec4(-1.0, 0.0, 0.0, half.x), vec4(0.0, 1.0, 0.0, half.y), vec4(0.0, -1.0, 0.0, half.y), vec4(0.0, 0.0, 1.0, half.z), vec4(0.0, 0.0, -1.0, half.z)]
+    let first = b.face_count
+    for i in 0usize..6usize {
+        cut_face(mut b, corners, i, 27.0)
+    }
+    let seed = b.hit.seed + b.count.to_u32() * 193u32
+    let pos = b.hit.origin + vec3(0.5, 0.0, 0.5) + at
+    let force = 1.0 - ramp(0.0, 1.32, (pos - b.hit.point).len())
+    let velocity = vec3(at.x * 3.5, 0.46 + 1.35 * force, at.z * 3.5) + scatter(seed) * 0.85 + b.hit.normal * (0.76 * force)
+    b.pieces[b.count] = Piece {
+        center: pos,
+        velocity,
+        axis: scatter(seed + 12u32),
+        spin: 3.0 + hash(seed + 7u32) * 6.0,
+        angle: 0.0,
+        radius: min(0.135, half.len() * 0.29),
+        life: 1.1 + hash(seed + 11u32) * 0.41,
+        size: vec3(0.0),
+        material: 0.0,
+        tint: 0.72 + 0.32 * hash(seed + 9u32),
+        first,
+        end: b.face_count,
+    }
+    b.count += 1usize
+}
+
+fn disassemble(mut b: Burst, rails: i32) {
+    let kind = b.hit.kind
+    if kind == 9 {
+        board(mut b, vec3(0.0, 0.49, 0.0), vec3(0.077, 0.49, 0.077))
+        for i in 0usize..4usize {
+            if rails & 1 << i.to_u32() == 0 {
+                continue
+            }
+            let side = if i % 2usize == 0usize {
+                -0.28
+            } else {
+                0.28
+            }
+            for j in 0usize..2usize {
+                let y = 0.40 + j.to_f32() * 0.38
+                if i < 2usize {
+                    board(mut b, vec3(side, y, 0.0), vec3(0.22, 0.059, 0.037))
+                } else {
+                    board(mut b, vec3(0.0, y, side), vec3(0.037, 0.059, 0.22))
+                }
+            }
+        }
+        return
+    }
+    for i in 0usize..2usize {
+        let side = i.to_f32() * 2.0 - 1.0
+        if kind == 10 {
+            for j in 0usize..5usize {
+                let y = 0.10 + j.to_f32() * 0.20
+                board(mut b, vec3(0.0, y, 0.44 * side), vec3(0.475, 0.10, 0.038))
+                board(mut b, vec3(0.44 * side, y, 0.0), vec3(0.038, 0.10, 0.40))
+                board(mut b, vec3(0.0, 0.5 + 0.459 * side, y * 0.8 - 0.40), vec3(0.40, 0.041, 0.08))
+            }
+        } else if kind == 11 {
+            board(mut b, vec3(0.435 * side, 0.207, 0.0), vec3(0.024, 0.196, 0.205))
+            for j in 0usize..3usize {
+                board(mut b, vec3(0.0, 0.095 + j.to_f32() * 0.121, 0.224 * side), vec3(0.453, 0.058, 0.019))
+            }
+        } else {
+            for j in 0usize..2usize {
+                let leg = vec3(side * 0.372, 0.413, (j.to_f32() - 0.5) * 0.514)
+                board(mut b, leg, vec3(0.06, 0.413, 0.06))
+            }
+            board(mut b, vec3(0.0, 0.748, side * 0.297), vec3(0.443, 0.068, 0.044))
+        }
+    }
+    if kind == 12 {
+        for j in 0usize..5usize {
+            let t = j.to_f32() - 2.0
+            board(mut b, vec3(0.0, 0.868, 0.144 * t), vec3(0.5, 0.052, 0.07))
+            if abs(t) < 2.0 {
+                board(mut b, vec3(0.0, 0.281, 0.127 * t), vec3(0.438, 0.028, 0.061))
+            }
+        }
+    }
+}
+
+fn chips(mut b: Burst) {
+    let hit = b.hit
+    let light = hit.category == CHIP
+    let bank = hit.category == BANK
+    let wood = hit.kind == 2 || hit.kind == 3 || hit.kind >= 9
+    let fire = hit.kind == 8
+    let lamp = hit.kind == 7
+    let sparks = (hit.kind == 4 || hit.kind == 6 || lamp || fire) && hit.point.y > 0.02
+    let count = if light {
+        30usize
+    } else if bank {
+        79usize
+    } else {
+        61usize
+    }
+    for i in 0usize..count {
+        let seed = hit.seed + 5027u32 + i.to_u32() * 73u32
+        let a = hash(seed)
+        let spark = sparks && i % 4usize == 0usize
+        let spray = scatter(seed + 5u32)
+        let cone = spray - hit.normal * dot(spray, hit.normal)
+        let start = if bank {
+            hit.point + cone * (0.51 * a)
+        } else if fire {
+            hit.origin + vec3(0.5, 0.144, 0.5) + spray * vec3(0.346, 0.129, 0.346)
+        } else if hit.kind == 11 {
+            hit.origin + vec3(0.5, 0.38, 0.5) + spray * vec3(0.44, 0.12, 0.20)
+        } else if lamp {
+            hit.origin + vec3(0.5, 0.276, 0.5) + spray * vec3(0.112, 0.237, 0.112)
+        } else {
+            hit.point + cone * 0.076 + hit.normal * 0.03
+        }
+        let material = if spark {
+            28.0
+        } else if lamp {
+            if i % 3usize == 0usize {
+                7.0
+            } else {
+                29.0
+            }
+        } else if hit.kind == 11 && i % 3usize == 0usize {
+            25.0
+        } else if hit.kind == 11 && i % 3usize == 1usize {
+            31.0
+        } else if fire && i % 3usize == 0usize {
+            32.0
+        } else if wood {
+            if i % 5usize == 0usize {
+                32.0
+            } else {
+                27.0
+            }
+        } else if hit.kind == 5 {
+            if i % 7usize == 0usize && bank && start.y > 0.75 {
+                25.0
+            } else {
+                31.0
+            }
+        } else {
+            30.0
+        }
+        let extent = (0.013 + 0.066 * a * a) * if light {
+            0.67
+        } else if bank {
+            1.43
+        } else {
+            1.0
+        }
+        let size = if spark {
+            vec3(0.006 + a * 0.005, 0.038 + a * 0.079, 0.006)
+        } else if material == 31.0 || material == 25.0 {
+            vec3(0.76, 0.58, 0.69) * extent
+        } else if wood {
+            vec3(0.27, 1.87, 0.135) * extent
+        } else if lamp {
+            vec3(0.56, 1.11, 0.074) * extent
+        } else {
+            vec3(0.79, 1.0, 0.64) * extent
+        }
+        let life = if spark {
+            0.115 + a * 0.226
+        } else if light {
+            0.37 + a * 0.41
+        } else {
+            0.69 + a * 0.77
+        }
+        let speed = if spark {
+            6.7
+        } else {
+            1.31 + 2.67 * (1.0 - a)
+        }
+        let lift = vec3(0.0, 1.14 + hash(seed + 9u32) * 2.1, 0.0)
+        let velocity = cone * speed + hit.normal * (0.29 + hash(seed + 3u32) * 1.52) + lift
+        b.pieces[b.count] = Piece {
+            center: start,
+            velocity,
+            axis: scatter(seed + 12u32),
+            spin: 9.0 + 17.0 * hash(seed + 18u32),
+            angle: hash(seed + 22u32) * 6.28,
+            radius: size.x,
+            size,
+            life,
+            material,
+            tint: 0.72 + 0.81 * hash(seed + 11u32),
+            first: 0usize,
+            end: 0usize,
+        }
+        b.count += 1usize
+    }
+}
+
+pub fn shatter(mut b: Burst, hit: Strike, rocks: [Boulder], mined: i32, rails: i32) {
+    b.hit = hit
+    b.count = 0usize
+    b.face_count = 0usize
+    b.corner_count = 0usize
+    b.until = hit.time + if hit.tree >= 0 {
+        FALL_DURATION
+    } else if hit.category == CHIP {
+        0.78
+    } else {
+        1.59
+    }
+    let mut planes = [vec4(0.0); 44]
+    if hit.category == ROCK {
+        for i in 0usize..rocks.len() {
+            if rocks[i].id == mined {
+                let outside = boulder_planes(mut planes, rocks[i])
+                split(mut b, mut planes, outside, rocks[i].size)
+                break
+            }
+        }
+    } else if hit.category >= 9 {
+        disassemble(mut b, rails)
+    } else if hit.category > 0 && hit.kind < 7 {
+        let outside = envelope(mut planes, hit)
+        split(mut b, mut planes, outside, 1.0)
+    }
+    chips(mut b)
+}
+
+fn travel(mut piece: Piece, h: [f32], blocks: [Block], dt: f32, age: f32) {
+    let spark = piece.material == 28.0
+    let gravity = vec3(0.0, 9.81, 0.0)
+    let drag = if piece.center.y < 0.0 {
+        6.4
+    } else if piece.material == 0.0 {
+        0.49
+    } else {
+        1.47
+    }
+    piece.velocity = (piece.velocity - gravity * dt) * (1.0 - drag * dt)
+    let pos = piece.center + piece.velocity * dt
+    let size = piece.radius * (1.0 - ramp(piece.life * 0.57, piece.life, age))
+    let mut floor = ground(h, pos.x, pos.z)
+    // Sample the new world, including the surface exposed by this blow.
+    for i in 0usize..blocks.len() {
+        let cell = blocks[i]
+        let x = cell.x.to_f32() + 0.5
+        let z = cell.z.to_f32() + 0.5
+        if abs(pos.x - x) > 0.5 || abs(pos.z - z) > 0.5 || cell.kind == 7 || cell.kind == 9 {
+            continue
+        }
+        let bottom = if cell.kind >= 8 {
+            max(ground(h, x, z), cell.y.to_f32())
+        } else {
+            cell.y.to_f32()
+        }
+        let top = bottom + height(cell)
+        if top <= piece.center.y + size && top > floor {
+            floor = top
+        }
+    }
+    let previous = piece.center
+    piece.center = pos
+    piece.angle += piece.spin * dt
+    if pos.y >= floor + size || piece.velocity.y > 0.0 {
+        return
+    }
+    if spark {
+        piece.life = 0.0
+        return
+    }
+    let restitution = if piece.material == 31.0 {
+        0.15
+    } else {
+        0.34
+    }
+    let speed = piece.velocity
+    let lift = if speed.y < -0.52 {
+        -speed.y * restitution
+    } else {
+        0.0
+    }
+    piece.velocity = vec3(speed.x * 0.61, lift, speed.z * 0.61)
+    // Partially buried footings ease out of the soil without jumping
+    // straight to the surface in the first frame of a split.
+    let surface = min(floor + size, previous.y + dt * 0.26)
+    piece.center = vec3(pos.x, surface, pos.z)
+    piece.spin *= 0.43
+}
+
+pub fn advance(mut b: Burst, h: [f32], blocks: [Block], from: f32, now: f32) {
+    let age = now - b.hit.time
+    let mut left = min(now - from, age)
+    while left > 0.00001 {
+        let dt = min(left, 1.0 / 90.0)
+        left -= dt
+        for i in 0usize..b.count {
+            if b.pieces[i].life > age {
+                travel(mut b.pieces[i], h, blocks, dt, age)
+            }
+        }
+    }
+}

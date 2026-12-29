@@ -1,0 +1,333 @@
+//! What an animal can know. It sees what is in front of it and lit, hears
+//! what makes noise and smells what the wind brings, and it needs a moment to
+//! be sure.
+
+use anatomy.{WOLF, FOX, HARE, HIND, SPIDER}
+
+use motion.{GRAZE, DRINK, SLEEP, REST, STALK, ROOT, FEED}
+
+use sandbox.{Game, ground}
+
+use crate.valley.{ramp}
+
+use crate.wildlife.being.{
+    Wild,
+    Animal,
+    Presence,
+    Mode,
+    Moment,
+    PLAYER,
+    NOBODY,
+    alive,
+    young,
+    body,
+    newborn,
+    fair,
+}
+
+use crate.wildlife.species.{Temper, temper, dread}
+
+use crate.wildlife.terrain.{cover, firelight, glimpse}
+
+/// Fright at which an animal looks up, grows restless and runs.
+pub const WARY: f32 = 0.28
+
+pub const UNEASY: f32 = 0.62
+
+pub const SURE: f32 = 1.0
+
+/// Watch how the player moves and how much of them shows.
+pub fn observe(mut w: Wild, g: Game, h: [f32], buried: bool, dt: f32) {
+    let moved = (g.eye.xz - w.you.eye.xz) / dt
+    let velocity = if moved.len() > 30.0 {
+        vec2(0.0)
+    } else {
+        mix(w.you.velocity, moved, min(1.0, 9.0 * dt))
+    }
+    let speed = velocity.len()
+    // Only the head of a swimmer shows, and nothing of a diver.
+    let stance = if g.swimming {
+        0.26 * (1.0 - g.submerged)
+    } else if g.sneaking {
+        0.42
+    } else {
+        0.7
+    }
+    let shade = 1.0 - 0.35 * cover(w.land, g.eye.xz)
+    let mut feet = g.eye - vec3(0.0, if g.swimming {
+        0.42
+    } else {
+        1.68
+    }, 0.0)
+    if g.grounded && !buried {
+        feet.y = max(feet.y, ground(h, feet.x, feet.z))
+    }
+    w.you = Presence {
+        eye: g.eye,
+        feet,
+        velocity,
+        speed,
+        plain: stance * (0.6 + 0.4 * min(1.0, speed / 3.0)) * shade,
+        noise: g.noise,
+        scent: if g.swimming {
+            0.4 * (1.0 - g.submerged)
+        } else {
+            1.0
+        },
+        mortal: !g.creative,
+        buried,
+        fire: firelight(w.land, g.eye.xz),
+    }
+}
+
+// Every sense fades from certain nearby to nothing at the end of its range.
+fn fade(range: f32, near: f32, far: f32) -> f32 {
+    if far >= range {
+        0.0
+    } else {
+        ramp(range, range * near, far)
+    }
+}
+
+fn seen(t: Temper, a: Animal, gap: vec2, plain: f32, m: Moment) -> f32 {
+    let far = gap.len()
+    if dot(a.dir, gap) < t.cone * far && far > 2.0 {
+        return 0.0
+    }
+    let range = t.sight * mix(t.dark, 1.0, m.daylight) * plain * (1.0 - 0.45 * m.sky.storm)
+    let busy = if a.act == GRAZE || a.act == DRINK || a.act == ROOT || a.act == FEED {
+        0.5
+    } else if a.act == SLEEP {
+        0.0
+    } else {
+        1.0
+    }
+    fade(range, 0.4, far) * busy
+}
+
+fn heard(t: Temper, a: Animal, far: f32, noise: f32, m: Moment) -> f32 {
+    let range = t.hearing * noise * (1.0 - 0.5 * m.sky.storm - 0.2 * m.sky.gust)
+    fade(range, 0.3, far) * if a.act == SLEEP {
+        0.6
+    } else {
+        0.9
+    }
+}
+
+// The wind carries scent in a plume. Upwind there is nothing to smell.
+fn smelt(t: Temper, gap: vec2, m: Moment) -> f32 {
+    let far = gap.len()
+    let downwind = -dot(gap, m.sky.wind) / max(far, 0.1)
+    let range = t.scent * (0.3 + 0.7 * m.sky.gust) * (1.0 - 0.7 * m.sky.storm) * ramp(0.35, 0.85, downwind)
+    0.8 * fade(range, 0.25, far)
+}
+
+// An animal that knows people, or has grown used to this one, hardly looks up.
+fn familiarity(a: Animal) -> f32 {
+    max(a.trust, 0.55 * a.wont)
+}
+
+/// How near is too near for this animal now.
+pub fn distance_kept(a: Animal, you: Presence) -> f32 {
+    let ease = 1.0 - 0.98 * familiarity(a)
+    let hurry = if you.speed > 5.5 {
+        1.25
+    } else {
+        0.75 + 0.45 * you.plain
+    }
+    temper(a.form).flight * ease * hurry
+}
+
+// Something far off may be worth a look. The nearer it is, the worse.
+fn worry(evidence: f32, far: f32, kept: f32, curiosity: f32) -> f32 {
+    evidence * (0.42 * curiosity + 0.95 * ramp(2.4 * kept, kept, far))
+}
+
+/// Take in the surroundings, several times a second at most.
+pub fn sense(mut w: Wild, h: [f32], i: usize, m: Moment, dt: f32) {
+    w.animals[i].due -= dt
+    if w.animals[i].due > 0.0 {
+        return
+    }
+    let waited = 0.16 + 0.012 * (i % 8usize).to_f32()
+    let a = w.animals[i]
+    let t = temper(a.form)
+    let eye = a.p + vec3(0.0, body(w, i).height * a.scale, 0.0)
+    let gap = w.you.eye - eye
+    let far = gap.xz.len()
+    let mut evidence = 0.0
+    let mut fright = 0.0
+    let mut threat = NOBODY
+    // Walls of rock lie between the surface and the caves.
+    if abs(gap.y) < 24.0 && (a.form == SPIDER) == w.you.buried {
+        let mut sight = seen(t, a, gap.xz, w.you.plain, m)
+        if sight > 0.02 && !w.you.buried {
+            sight *= glimpse(w.land, h, eye, w.you.eye)
+        }
+        evidence = max(sight, max(heard(t, a, far, w.you.noise, m), smelt(t, gap.xz, m) * w.you.scent))
+        if evidence > 0.05 {
+            fright = worry(evidence, far, distance_kept(a, w.you), 1.0 - familiarity(a))
+            threat = PLAYER
+        }
+    }
+    let mut hunter = 0usize
+    let mut fear = 0.0
+    for j in 0usize..w.animals.len() {
+        let b = w.animals[j]
+        if !alive(b) || young(b) || b.band == a.band {
+            continue
+        }
+        let awe = dread(a.form, young(a), b.form)
+        let to = b.p.xz - a.p.xz
+        if awe == 0.0 || to.len_sq() > 10000.0 {
+            continue
+        }
+        let plain = if b.act == STALK {
+            // A fox in the grass is hardly there at all.
+            if b.form == FOX {
+                0.22
+            } else {
+                0.36
+            }
+        } else {
+            0.6 + 0.4 * min(1.0, b.speed / 3.0)
+        }
+        // Creeping feet are silent, galloping ones shake the ground.
+        let stir = if b.act == STALK {
+            0.1
+        } else {
+            min(1.0, b.speed / 9.0)
+        }
+        let mut sight = seen(t, a, to, plain, m)
+        if sight > 0.02 {
+            sight *= glimpse(w.land, h, eye, b.p + vec3(0.0, 0.7, 0.0))
+        }
+        let clue = max(sight, max(heard(t, a, to.len(), stir, m), 0.7 * smelt(t, to, m)))
+        // Whoever comes at a run is feared from further away.
+        let kept = t.flight * (1.15 - 0.4 * a.wont) * (1.0 + 1.4 * ramp(4.0, 9.0, b.speed))
+        let scare = awe * worry(clue, to.len(), kept, 0.5)
+        if scare > fear {
+            fear = scare
+            hunter = j
+        }
+    }
+    if fear > fright && fear > 0.05 {
+        fright = fear
+        threat = hunter.to_i32()
+        evidence = 1.0
+    }
+    settle(mut w.animals[i], fright, threat, evidence, waited)
+    // Somebody who keeps still for minutes becomes part of the scenery.
+    w.animals[i].wont = if threat != PLAYER || w.you.speed > 2.0 {
+        max(0.0, a.wont - waited / 90.0)
+    } else {
+        min(1.0, a.wont + waited / 150.0)
+    }
+    if threat != NOBODY {
+        w.animals[i].look = if threat == PLAYER {
+            w.you.eye
+        } else {
+            w.animals[hunter].p + vec3(0.0, 0.8, 0.0)
+        }
+    }
+    w.animals[i].due = waited
+}
+
+// Fright rises within a second or two and wears off over half a minute. What
+// an animal has got used to only counts again once it gets worse.
+fn settle(mut a: Animal, scare: f32, threat: i32, evidence: f32, waited: f32) {
+    let fright = if scare > a.used + 0.08 {
+        scare
+    } else {
+        min(scare, 0.9 * WARY)
+    }
+    a.used = max(min(a.used, scare), a.used - waited / 240.0)
+    if fright > a.fright {
+        a.fright = min(fright, a.fright + waited * (0.7 + 2.4 * evidence))
+        a.threat = threat
+    } else {
+        a.fright = max(fright, a.fright - waited * 0.055)
+    }
+    if a.act == SLEEP && a.fright > UNEASY || a.act == REST && a.fright > WARY {
+        // Long legs take a moment to unfold. A hare is up and away.
+        a.hold = max(a.hold, if a.form == HARE {
+            0.15
+        } else {
+            0.7
+        })
+    }
+}
+
+/// Put everyone who hears an alarm call on their guard. Those who are moving
+/// off already have heard enough, and the hunters know that it is about them.
+pub fn alarm(mut w: Wild, i: usize) {
+    let caller = w.animals[i]
+    for j in 0usize..w.animals.len() {
+        let a = w.animals[j]
+        let far = (a.p.xz - caller.p.xz).len()
+        if j == i || !alive(a) || a.mode == Mode.Nervous || far > 75.0 || dread(a.form, true, WOLF) == 0.0 {
+            continue
+        }
+        if caller.threat >= 0 && caller.threat < PLAYER && w.animals[caller.threat.to_usize()].band == a.band {
+            continue
+        }
+        let share = if a.band == caller.band {
+            UNEASY + 0.12
+        } else {
+            WARY + 0.1
+        }
+        if a.fright < share {
+            w.animals[j].fright = share
+            w.animals[j].threat = caller.threat
+            w.animals[j].look = caller.look
+        }
+    }
+}
+
+test "sight needs light, movement and a head turned the right way" {
+    let mut a = newborn(HIND)
+    let t = temper(HIND)
+    let noon = fair(12.0)
+    let night = Moment { daylight: 0.0, ..noon }
+    let ahead = vec2(30.0, 0.0)
+    a.dir = vec2(1.0, 0.0)
+    assert seen(t, a, ahead, 0.7, noon) > seen(t, a, ahead, 0.7, night)
+    assert seen(t, a, ahead, 0.7, noon) > seen(t, a, ahead, 0.25, noon)
+    assert seen(t, a, -ahead, 0.7, noon) == 0.0
+    a.act = SLEEP
+    assert seen(t, a, ahead, 0.7, noon) == 0.0
+}
+
+test "scent travels with the wind and drowns in a storm" {
+    let t = temper(HIND)
+    let m = fair(12.0)
+    let downwind = -m.sky.wind * 20.0
+    let mut storm = m
+    storm.sky.storm = 1.0
+    assert smelt(t, downwind, m) > 0.2
+    assert smelt(t, -downwind, m) == 0.0
+    assert smelt(t, downwind, storm) < smelt(t, downwind, m)
+}
+
+test "noise carries further than quiet feet" {
+    let t = temper(HIND)
+    let a = newborn(HIND)
+    let m = fair(12.0)
+    assert heard(t, a, 25.0, 1.0, m) > 0.5 && heard(t, a, 25.0, 0.2, m) == 0.0
+}
+
+test "fright builds through every stage and fades again" {
+    let mut a = newborn(HIND)
+    let mut stages = 0
+    for k in 0usize..40usize {
+        settle(mut a, 1.3, PLAYER, 1.0, 0.16)
+        if stages == 0 && a.fright > WARY && a.fright < UNEASY || stages == 1 && a.fright > UNEASY && a.fright < SURE || stages == 2 && a.fright > SURE {
+            stages += 1
+        }
+    }
+    assert stages == 3
+    for k in 0usize..200usize {
+        settle(mut a, 0.0, NOBODY, 0.0, 0.16)
+    }
+    assert a.fright < 0.1
+}

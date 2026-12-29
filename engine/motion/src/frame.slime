@@ -1,0 +1,198 @@
+//! The arithmetic of joints: turning a bone about its own axes, pointing it
+//! along a limb, and easing toward a goal without overshooting it.
+
+use crate.{Bone, turned}
+
+/// Cosine and sine of an angle. Below a hundred-thousandth of a radian they are
+/// one and the angle itself to the last bit, which the general functions can
+/// only prove by slow long arithmetic; joints at rest are full of such angles.
+pub fn arc(a: f32) -> (f32, f32) {
+    if abs(a) < 0.00001 {
+        (1.0, a)
+    } else {
+        (a.cos(), a.sin())
+    }
+}
+
+/// The angle whose sine is `y`, or the nearest there is.
+pub fn slant(y: f32) -> f32 {
+    if abs(y) < 0.00001 {
+        y
+    } else {
+        asin(clamp(y, -1.0, 1.0))
+    }
+}
+
+/// Raise the front of a bone about its lateral axis.
+pub fn pitch(b: Bone, a: f32) -> Bone {
+    let (c, s) = arc(a)
+    Bone { x: b.x * c + b.y * s, y: b.y * c - b.x * s, ..b }
+}
+
+/// Swing the front of a bone to its right.
+pub fn yaw(b: Bone, a: f32) -> Bone {
+    let (c, s) = arc(a)
+    Bone { x: b.x * c + b.z * s, z: b.z * c - b.x * s, ..b }
+}
+
+/// Drop the right side of a bone.
+pub fn roll(b: Bone, a: f32) -> Bone {
+    let (c, s) = arc(a)
+    Bone { y: b.y * c + b.z * s, z: b.z * c - b.y * s, ..b }
+}
+
+/// Turn a bone about an axis given in its own frame.
+pub fn spin(b: Bone, axis: vec3, a: f32) -> Bone {
+    let k = turned(b, axis)
+    let (c, s) = arc(a)
+    let turn = |v: vec3| v * c + cross(k, v) * s + k * (dot(k, v) * (1.0 - c))
+    Bone { x: turn(b.x), y: turn(b.y), z: turn(b.z), p: b.p }
+}
+
+/// The same bone hung from a point fixed in another.
+pub fn hang(b: Bone, from: Bone, offset: vec3) -> Bone {
+    Bone { p: from.p + turned(from, offset), ..b }
+}
+
+/// The frame at `p` in which a bone that lay along `rest` lies along `now`,
+/// with its lateral axis as near `side` as that allows.
+pub fn aim(p: vec3, rest: vec3, now: vec3, side: vec3) -> Bone {
+    let a = rest.normalize()
+    let c = (vec3(0.0, 0.0, 1.0) - a * a.z).normalize()
+    let b = cross(c, a)
+    let d = now.normalize()
+    let f = (side - d * dot(side, d)).normalize()
+    let e = cross(f, d)
+    Bone {
+        x: d * a.x + e * b.x + f * c.x,
+        y: d * a.y + e * b.y + f * c.y,
+        z: d * a.z + e * b.z + f * c.z,
+        p,
+    }
+}
+
+/// Middle joint of a two-link chain that bows toward `bow`.
+pub fn joint(from: vec3, to: vec3, first: f32, second: f32, bow: vec3) -> vec3 {
+    let line = to - from
+    let far = max(line.len(), 0.0001)
+    let along = line / far
+    let x = clamp((first * first + far * far - second * second) / (2.0 * far), -first, first)
+    let out = (bow - along * dot(bow, along)).normalize()
+    from + along * x + out * sqrt(max(0.0, first * first - x * x))
+}
+
+/// The same chain bent about the axis `side`, so that it can fold right up
+/// without snapping through to the other way.
+pub fn hinge(from: vec3, to: vec3, first: f32, second: f32, side: vec3) -> vec3 {
+    joint(from, to, first, second, cross(side, to - from))
+}
+
+/// A critically damped approach: quick, smooth from any state, and exact for
+/// any length of step.
+@copy
+pub struct Ease {
+    rate: f32,
+    dt: f32,
+    fade: f32,
+}
+
+pub fn ease(rate: f32, dt: f32) -> Ease {
+    Ease { rate, dt, fade: exp(-rate * dt) }
+}
+
+pub fn follow(e: Ease, mut x: f32, mut v: f32, goal: f32) {
+    let d = x - goal
+    let t = (v + d * e.rate) * e.dt
+    v = (v - t * e.rate) * e.fade
+    x = goal + (d + t) * e.fade
+}
+
+pub fn chase(e: Ease, mut x: vec3, mut v: vec3, goal: vec3) {
+    let d = x - goal
+    let t = (v + d * e.rate) * e.dt
+    v = (v - t * e.rate) * e.fade
+    x = goal + (d + t) * e.fade
+}
+
+/// How far `t` has passed from `a` to `b`, starting and ending gently.
+pub fn ramp(a: f32, b: f32, t: f32) -> f32 {
+    let x = clamp((t - a) / (b - a), 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Rise from `a` to `b`, hold, and fall from `c` to `d`.
+pub fn swell(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    ramp(a, b, t) * (1.0 - ramp(c, d, t))
+}
+
+/// A sine that is exactly nought at every half turn.
+pub fn wave(turns: f32) -> f32 {
+    (6.2831855 * (0.25 - abs(fract(turns + 0.25) - 0.5))).sin()
+}
+
+/// A fixed random number in 0..1 for each key.
+pub fn chance(key: u32) -> f32 {
+    let x = (key ^ key >> 16u32).wrapping_mul(0x7feb352du32)
+    let y = (x ^ x >> 15u32).wrapping_mul(0x846ca68bu32)
+    ((y ^ y >> 16u32) >> 8u32).to_f32() * 0.000000059604645
+}
+
+/// Things that happen now and then: the progress from 0 to 1 of an event
+/// lasting `span` seconds somewhere within each `every` seconds, or -1.
+pub fn event(age: f32, every: f32, span: f32, seed: u32) -> f32 {
+    let slot = (age / every).floor()
+    let start = chance(seed.wrapping_add(slot.trunc_i32().to_u32().wrapping_mul(7919u32))) * (every - span)
+    let t = (age - slot * every - start) / span
+    if t < 0.0 || t > 1.0 {
+        -1.0
+    } else {
+        t
+    }
+}
+
+/// Aimless drift between -1 and 1 that dwells and then moves on.
+pub fn drift(age: f32, every: f32, seed: u32) -> f32 {
+    let slot = (age / every).floor()
+    let n = seed.wrapping_add(slot.trunc_i32().to_u32().wrapping_mul(6089u32))
+    mix(chance(n), chance(n.wrapping_add(6089u32)), ramp(0.6, 1.0, age / every - slot)) * 2.0 - 1.0
+}
+
+test "a turned frame stays square and a bent chain keeps its lengths" {
+    let b = Bone {
+        x: vec3(1.0, 0.0, 0.0),
+        y: vec3(0.0, 1.0, 0.0),
+        z: vec3(0.0, 0.0, 1.0),
+        p: vec3(0.0),
+    }
+    let c = roll(pitch(yaw(b, 0.7), -0.4), 1.1)
+    assert (cross(c.x, c.y) - c.z).len() < 0.00001
+    assert (turned(aim(vec3(0.0), vec3(0.2, -0.9, 0.05), c.x, c.z), vec3(0.2, -0.9, 0.05).normalize()) - c.x).len() < 0.00001
+    let k = joint(vec3(0.0), vec3(0.0, -0.8, 0.1), 0.5, 0.45, vec3(1.0, 0.0, 0.0))
+    assert abs(k.len() - 0.5) < 0.0001 && abs((k - vec3(0.0, -0.8, 0.1)).len() - 0.45) < 0.0001 && k.x > 0.0
+}
+
+test "the smallest angles lose nothing by the short way" {
+    for i in 1..200 {
+        let a = i.to_f32() * 0.0000001
+        let (c, s) = arc(a)
+        assert c == a.cos() && s == a.sin()
+        assert slant(-a) == asin(-a)
+    }
+    for i in 0..40 {
+        let t = i.to_f32() * 0.05 - 1.0
+        assert abs(wave(t) - (6.2831855 * t).sin()) < 0.00001
+    }
+}
+
+test "easing settles on its goal whatever the step" {
+    for n in [3, 30, 300] {
+        let mut x = 0.0
+        let mut v = 0.0
+        let e = ease(6.0, 3.0 / n.to_f32())
+        for i in 0..n {
+            follow(e, mut x, mut v, 1.0)
+            assert x < 1.00001
+        }
+        assert abs(x - 1.0) < 0.001
+    }
+}

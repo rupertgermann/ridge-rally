@@ -1,0 +1,480 @@
+//! What an animal, a band and their world remember. Every other module in
+//! this folder reads and writes these.
+
+use anatomy.{CALF, plan}
+
+use cues.{Cue}
+
+use motion.{Bone, REST, SLEEP, STAND}
+
+use crate.weather.{Climate}
+
+use crate.wildlife.terrain.{Land}
+
+/// Stands for the player wherever an animal can be feared or attacked.
+pub const PLAYER: i32 = 24
+
+pub const NOBODY: i32 = -1
+
+/// What one animal is feeling, from grazing in peace to a pitched fight.
+@copy
+pub enum Mode {
+    Calm,
+    /// Frozen, making out what it noticed.
+    Alert,
+    /// Uneasy. Moves off, stamps and warns the others.
+    Nervous,
+    Flight,
+    /// Threatens, so that nobody has to get hurt.
+    Warn,
+    /// A straight rush that is hard to steer.
+    Charge,
+    /// Keeps its distance and waits for an opening.
+    Circle,
+    /// Closes in to strike.
+    Press,
+    /// Breaks contact after a strike or a wound.
+    Withdraw,
+}
+
+/// What a band is doing together.
+@copy
+pub enum Errand {
+    Forage,
+    Water,
+    Bed,
+    Shelter,
+    Hunt,
+    Feed,
+    /// Testing the player.
+    Harry,
+}
+
+@copy
+pub struct Animal {
+    /// Body, or 0 for an empty place. See the `anatomy` package.
+    pub form: i32,
+    pub band: usize,
+    pub seed: u32,
+    pub luck: u32,
+    pub scale: f32,
+    pub p: vec3,
+    pub dir: vec2,
+    pub turn: f32,
+    pub speed: f32,
+    /// Slide from a blow, which fades quickly.
+    pub push: vec2,
+    // Where it is going: the goal, the next corner on the way, how fast, how
+    // close is close enough, and which way to face once there.
+    pub goal: vec2,
+    pub via: vec2,
+    pub pace: f32,
+    pub near: f32,
+    pub face: vec2,
+    /// Wants a route worked out. Lost means there was none.
+    pub plan: bool,
+    pub lost: bool,
+    pub swims: bool,
+    /// Angle it leaves its line by to get around something, and how far that
+    /// way is clear.
+    pub veer: f32,
+    pub room: f32,
+    pub glance: f32,
+    pub stall: f32,
+    /// Seconds to get up or gather itself before it can move.
+    pub hold: f32,
+    // What the body is busy with, what it means to do on arrival and for how
+    // long.
+    pub act: i32,
+    pub clock: f32,
+    pub span: f32,
+    pub next: i32,
+    pub until: f32,
+    /// Leaps left in a bout of play.
+    pub frisk: i32,
+    // Needs grow from 0 to 1.
+    pub hunger: f32,
+    pub thirst: f32,
+    pub fatigue: f32,
+    pub winded: f32,
+    pub wet: f32,
+    // Wounds. The point and radius are in the rest pose.
+    pub health: f32,
+    pub bleed: f32,
+    pub blood: f32,
+    pub wound: vec3,
+    pub spread: f32,
+    pub blow: vec3,
+    pub stun: f32,
+    /// Rations left on the carcass.
+    pub meat: f32,
+    pub mode: Mode,
+    pub since: f32,
+    /// Seconds until it takes in its surroundings again.
+    pub due: f32,
+    /// 0 is unaware, 1 is certain of danger.
+    pub fright: f32,
+    /// The fright it has got used to after a good look at the cause.
+    pub used: f32,
+    pub threat: i32,
+    pub look: vec3,
+    pub heed: f32,
+    pub anger: f32,
+    /// How well it knows people. Shortens the distance it keeps.
+    pub trust: f32,
+    /// How used it has grown to this person standing still.
+    pub wont: f32,
+    pub mark: i32,
+    pub aim: vec2,
+    pub bluffs: i32,
+    pub rest: f32,
+    /// Seconds until it may call again. Below zero it is about to.
+    pub voice: f32,
+    /// Seconds its last call can still take.
+    pub calling: f32,
+    /// Seconds until it chews, laps or pants on.
+    pub mouth: f32,
+    /// Seconds since the body was last posed.
+    pub lag: f32,
+}
+
+/// The measures of a body that behaviour depends on, for scale 1. See `Plan`.
+@copy
+pub struct Build {
+    pub walk: f32,
+    pub trot: f32,
+    pub gallop: f32,
+    pub height: f32,
+    pub reach: f32,
+    pub girth: f32,
+}
+
+/// A part of a body that weapons can strike, where it is right now. A radius
+/// of zero marks an unused place.
+@copy
+pub struct Target {
+    pub a: vec3,
+    pub b: vec3,
+    pub radius: f32,
+    pub vital: f32,
+    /// The bone it hangs on and where that bone pivots in the rest pose.
+    pub bone: Bone,
+    pub joint: vec3,
+}
+
+pub const TARGETS: usize = 10
+
+@copy
+pub struct Band {
+    /// Body of an ordinary grown member.
+    pub kind: i32,
+    pub first: usize,
+    pub size: usize,
+    pub errand: Errand,
+    pub until: f32,
+    pub goal: vec2,
+    /// The prey or carcass it is after.
+    pub mark: i32,
+    pub chasing: bool,
+    /// Direction the others took when they fled.
+    pub escape: vec2,
+    /// Seconds until it dares to try the player or another hunt again.
+    pub cowed: f32,
+    /// Seconds it has chased its prey, or since the player first heard it.
+    pub spent: f32,
+    pub loss: f32,
+    pub turn: f32,
+    /// The side of the player it can stand on: where that starts and how far
+    /// around it goes, as angles.
+    pub arc: vec2,
+    pub chorus: f32,
+    /// Seconds an empty band waits before others take its place.
+    pub away: f32,
+    pub luck: u32,
+}
+
+/// The player as animals perceive them.
+@copy
+pub struct Presence {
+    pub eye: vec3,
+    pub feet: vec3,
+    pub velocity: vec2,
+    pub speed: f32,
+    /// How plainly they show, and how loud they are.
+    pub plain: f32,
+    pub noise: f32,
+    /// How much of their scent reaches the air.
+    pub scent: f32,
+    /// Builders in creative mode are never attacked.
+    pub mortal: bool,
+    pub buried: bool,
+    /// How deep they stand in the glow of a fire, from 0 to 1.
+    pub fire: f32,
+}
+
+@copy
+pub struct Guard {
+    pub facing: vec2,
+    pub held: bool,
+    pub window: f32,
+    pub recovery: f32,
+    pub recoil: f32,
+    pub raise: f32,
+}
+
+/// The hour, the weather and how deep underground the player is.
+@copy
+pub struct Moment {
+    pub hour: f32,
+    pub daylight: f32,
+    pub burial: f32,
+    pub sky: Climate,
+}
+
+/// Sounds waiting to be passed on. See the `cues` package.
+pub struct Calls {
+    pub cues: [Cue; 64],
+    pub pending: usize,
+}
+
+pub struct Wild {
+    pub health: f32,
+    pub hunger: f32,
+    pub food: i32,
+    pub hurt: f32,
+    pub phase: f32,
+    /// Species under the crosshair within reach, its health and whether it
+    /// can be butchered.
+    pub focus: i32,
+    pub enemy_hp: f32,
+    pub carcass: bool,
+    /// Progress of the butchering in hand, and what the last one gave.
+    pub dressing: f32,
+    pub gathered: i32,
+    pub notice: i32,
+    pub guard: f32,
+    /// How closely a predator is pressing the player, from 0 to 1.
+    pub menace: f32,
+    pub animals: [Animal; 24],
+    pub bands: [Band; 8],
+    pub you: Presence,
+    pub land: Land,
+    pub clock: f32,
+    pub rest: f32,
+    /// Seconds since the last harm done by want of air.
+    pub choke: f32,
+    pub peak: f32,
+    pub swing: i32,
+    pub attacking: bool,
+    pub host: Guard,
+    /// Seconds until another animal may start a strike.
+    pub mercy: f32,
+    /// Seconds until a distant pack answers, or 0 for silence.
+    pub echo: f32,
+    pub router: usize,
+    pub tended: f32,
+    pub builds: [Build; 10],
+    /// Ten places for each animal, refreshed whenever the bodies move.
+    pub targets: [Target; 240],
+    pub calls: Calls,
+}
+
+/// A healthy animal at the origin with nothing on its mind.
+pub fn newborn(form: i32) -> Animal {
+    Animal {
+        form,
+        band: 0usize,
+        seed: 1u32,
+        luck: 1u32,
+        scale: 1.0,
+        p: vec3(0.0),
+        dir: vec2(1.0, 0.0),
+        turn: 0.0,
+        speed: 0.0,
+        push: vec2(0.0),
+        goal: vec2(0.0),
+        via: vec2(0.0),
+        pace: 0.0,
+        near: 0.0,
+        face: vec2(0.0),
+        plan: false,
+        lost: false,
+        swims: false,
+        veer: 0.0,
+        room: 0.0,
+        glance: 0.0,
+        stall: 0.0,
+        hold: 0.0,
+        act: STAND,
+        clock: 0.0,
+        span: 0.0,
+        next: STAND,
+        until: 0.0,
+        frisk: 0,
+        hunger: 0.3,
+        thirst: 0.3,
+        fatigue: 0.3,
+        winded: 0.0,
+        wet: 0.0,
+        health: 1.0,
+        bleed: 0.0,
+        blood: 0.0,
+        wound: vec3(0.0),
+        spread: 0.0,
+        blow: vec3(0.0),
+        stun: 0.0,
+        meat: 0.0,
+        mode: Mode.Calm,
+        since: 0.0,
+        due: 0.0,
+        fright: 0.0,
+        used: 0.0,
+        threat: NOBODY,
+        look: vec3(0.0),
+        heed: 0.0,
+        anger: 0.0,
+        trust: 0.0,
+        wont: 0.0,
+        mark: NOBODY,
+        aim: vec2(0.0),
+        bluffs: 0,
+        rest: 0.0,
+        voice: 0.0,
+        calling: 0.0,
+        mouth: 0.0,
+        lag: 0.0,
+    }
+}
+
+/// Fair weather at an hour of the day.
+pub fn fair(hour: f32) -> Moment {
+    let sky = Climate { storm: 0.0, gust: 0.4, wind: vec2(1.0, 0.0), flash: 0.0, wet: 0.0 }
+    Moment { hour, daylight: 1.0, burial: 0.0, sky }
+}
+
+pub fn alive(a: Animal) -> bool {
+    a.form != 0 && a.health > 0.0
+}
+
+/// Too young to hunt, fight or lead.
+pub fn young(a: Animal) -> bool {
+    a.scale < 0.7 || a.form == CALF
+}
+
+pub fn body(w: Wild, i: usize) -> Build {
+    w.builds[w.animals[i].form.to_usize()]
+}
+
+pub fn measure(form: i32) -> Build {
+    let p = plan(form)
+    Build {
+        walk: p.walk,
+        trot: p.trot,
+        gallop: p.gallop,
+        height: p.height,
+        reach: p.reach,
+        girth: p.girth,
+    }
+}
+
+/// Mass relative to a wolf.
+pub fn heft(w: Wild, i: usize) -> f32 {
+    let p = body(w, i)
+    14.9 * p.girth * p.height * p.reach * pow(w.animals[i].scale, 3.0)
+}
+
+pub fn say(mut c: Calls, id: i32, emitter: i32, at: vec3, gain: f32, size: f32, detail: f32) {
+    if c.pending < c.cues.len() {
+        c.cues[c.pending] = Cue { id, emitter, at, gain, size, detail }
+        c.pending += 1usize
+    }
+}
+
+/// Start an act that runs its course.
+pub fn perform(mut a: Animal, act: i32, span: f32) {
+    a.act = act
+    a.clock = 0.0
+    a.span = span
+}
+
+/// Settle into an act until something else comes up.
+pub fn keep(mut a: Animal, act: i32) {
+    if a.act != act {
+        perform(mut a, act, 0.0)
+    }
+}
+
+pub fn busy(a: Animal) -> bool {
+    a.span > 0.0 && a.clock < a.span
+}
+
+/// Change the mood, which also puts an end to play.
+pub fn enter(mut a: Animal, mode: Mode) {
+    a.mode = mode
+    a.since = 0.0
+    a.frisk = 0
+}
+
+/// Head for a place and do something there for a while.
+pub fn send(mut a: Animal, goal: vec2, pace: f32, near: f32, next: i32, until: f32) {
+    if a.act == REST || a.act == SLEEP {
+        a.hold = 1.1
+        keep(mut a, STAND)
+    }
+    a.goal = goal
+    a.via = goal
+    a.pace = pace
+    a.near = near
+    a.next = next
+    a.until = until
+    a.face = vec2(0.0)
+    a.plan = true
+    a.lost = false
+    a.swims = false
+    a.stall = 0.0
+}
+
+pub fn halt(mut a: Animal) {
+    a.goal = a.p.xz
+    a.via = a.goal
+    a.pace = 0.0
+    a.plan = false
+    a.stall = 0.0
+}
+
+/// A herd of deer follows its oldest hind. The stag comes along behind.
+pub fn leader(w: Wild, b: usize) -> usize {
+    let band = w.bands[b]
+    for k in 1usize..band.size + 1usize {
+        let i = band.first + k % band.size
+        if alive(w.animals[i]) && !young(w.animals[i]) {
+            return i
+        }
+    }
+    for i in band.first..band.first + band.size {
+        if alive(w.animals[i]) {
+            return i
+        }
+    }
+    band.first
+}
+
+pub fn strength(w: Wild, b: usize) -> i32 {
+    let band = w.bands[b]
+    let mut n = 0
+    for i in band.first..band.first + band.size {
+        if alive(w.animals[i]) && !young(w.animals[i]) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Where whatever an animal has in mind is now.
+pub fn whereabouts(w: Wild, mark: i32) -> vec3 {
+    if mark == PLAYER {
+        w.you.feet
+    } else {
+        w.animals[mark.to_usize()].p
+    }
+}

@@ -1,0 +1,218 @@
+//! What a save tells of the journey around the sandbox: the date, the vitals,
+//! the place, the levels of the sound and the animals. It stands at the end,
+//! behind what the sandbox writes.
+
+use crate.frontier.{Region, address, decode, encode, legacy, BELOW, LAKE, VEIL}
+
+use crate.levels.{recall}
+
+use crate.wildlife.{Wild, RECORD, record}
+
+use crate.wildlife.trials.{vacant}
+
+@copy
+pub struct Journey {
+    /// Whole days since the world began. Saves from before the calendar are of
+    /// the first one.
+    pub day: i32,
+    pub hour: f32,
+    pub muted: bool,
+    pub cuts: [f32; 3],
+    pub region: Region,
+    pub trailhead: Region,
+    pub health: f32,
+    pub hunger: f32,
+    pub food: i32,
+}
+
+pub fn outset() -> Journey {
+    Journey {
+        day: 0,
+        hour: 7.21,
+        muted: false,
+        cuts: [0.0; 3],
+        region: legacy(LAKE),
+        trailhead: Region { x: 6, z: -3, realm: 0 },
+        health: 1.0,
+        hunger: 1.0,
+        food: 3,
+    }
+}
+
+// The last float tells the forms apart. What is written now ends with the day,
+// the levels of the sound and the animals of the region.
+const CHRONICLE: f32 = -9.0
+
+const TAIL: usize = 19usize + RECORD
+
+// Older ends: coordinates of both regions, then map numbers, then only the
+// hour and the sound switch.
+const EXPEDITION: f32 = -6.0
+
+const NUMBERED: f32 = -5.0
+
+/// How many floats of a save belong to the sandbox.
+pub fn body(data: [f32]) -> usize {
+    let n = data.len()
+    if n == 0usize {
+        return 0usize
+    }
+    let mark = data[n - 1usize]
+    n.saturating_sub(if n > TAIL && mark == CHRONICLE {
+        TAIL
+    } else if n > 15usize && mark == EXPEDITION {
+        15usize
+    } else if n > 8usize && mark == NUMBERED {
+        8usize
+    } else {
+        2usize
+    })
+}
+
+fn numbered(slot: f32, last: i32) -> Region {
+    if !(slot >= 2.0 && slot <= last.to_f32() && slot == floor(slot)) {
+        return legacy(0)
+    }
+    legacy(slot.trunc_i32())
+}
+
+/// The journey in a save. A region with a realm below zero says that it makes
+/// no sense.
+pub fn read(data: [f32]) -> Journey {
+    let v = data[body(data)..data.len()]
+    let mut j = outset()
+    let mut fits = v.len() > 1usize && v[0] >= 0.0 && v[0] < 24.0
+    if fits {
+        j.hour = v[0]
+        j.muted = v[1] == 1.0
+    }
+    if v.len() == 8usize {
+        j.region = numbered(v[2], VEIL)
+        if v[6] >= 2.0 && v[6] < BELOW.to_f32() {
+            j.trailhead = legacy(v[6].trunc_i32())
+        }
+    } else if v.len() > 8usize {
+        j.region = decode(v[6usize..10usize], v[2])
+        j.trailhead = decode(v[10usize..14usize], 0.0)
+    }
+    if v.len() >= 8usize {
+        fits = fits && v[3] > 0.0 && v[3] <= 1.0 && v[4] >= 0.0 && v[4] <= 1.0 && v[5] >= 0.0 && v[5] <= 999999.0
+        if fits {
+            j.health = v[3]
+            j.hunger = v[4]
+            j.food = v[5].trunc_i32()
+        }
+    }
+    if v.len() == TAIL {
+        fits = fits && v[14] >= 0.0 && v[14] < 1000000.0
+        if fits {
+            j.day = v[14].trunc_i32()
+        }
+        for i in 0usize..3usize {
+            j.cuts[i] = recall(v[15usize + i])
+        }
+    }
+    if !fits || j.trailhead.realm != 0 {
+        j.region.realm = -1
+    }
+    j
+}
+
+/// The animals in a save, see `wildlife.reset`. Empty in older ones.
+pub fn animals(data: [f32]) -> [f32] {
+    let end = data.len()
+    if end - body(data) == TAIL {
+        data[end - 1usize - RECORD..end - 1usize]
+    } else {
+        data[0usize..0usize]
+    }
+}
+
+fn tell(j: Journey, w: Wild, mut v: [f32]) {
+    v[0] = j.hour
+    v[1] = if j.muted {
+        1.0
+    } else {
+        0.0
+    }
+    v[2] = j.region.realm.to_f32()
+    v[3] = j.health
+    v[4] = j.hunger
+    v[5] = j.food.to_f32()
+    encode(j.region, mut v[6usize..10usize])
+    encode(j.trailhead, mut v[10usize..14usize])
+    v[14] = j.day.to_f32()
+    for i in 0usize..3usize {
+        v[15usize + i] = j.cuts[i]
+    }
+    record(w, mut v[18usize..18usize + RECORD])
+    v[TAIL - 1usize] = CHRONICLE
+}
+
+/// Add the journey and the animals to a save of the sandbox. Returns the new
+/// length, or zero when it does not fit.
+pub fn write(j: Journey, w: Wild, mut data: [f32], length: usize) -> i32 {
+    let end = length + TAIL
+    if length == 0usize || end > data.len() {
+        return 0
+    }
+    tell(j, w, mut data[length..end])
+    end.to_i32()
+}
+
+// Put a tail behind five floats of a world. Returns the length of the whole.
+fn append(mut data: [f32], tail: [f32]) -> usize {
+    for i in 0usize..5usize {
+        data[i] = 1.0
+    }
+    for i in 0usize..tail.len() {
+        data[5usize + i] = tail[i]
+    }
+    5usize + tail.len()
+}
+
+test "the journey survives in every form it was written in" {
+    let mut data = [0.0; 800]
+    let mut n = append(mut data, [12.25, 1.0])
+    let first = read(data[0usize..n])
+    assert body(data[0usize..n]) == 5usize && first.hour == 12.25 && first.muted
+    assert address(first.region) == LAKE && first.health == 1.0 && first.food == 3 && first.day == 0
+    n = append(mut data, [9.0, 0.0, 4228.0, 0.5, 0.25, 2.0, 2115.0, NUMBERED])
+    let second = read(data[0usize..n])
+    assert body(data[0usize..n]) == 5usize && second.hour == 9.0 && address(second.region) == VEIL
+    assert second.trailhead.x == 1 && second.health == 0.5 && second.food == 2 && !second.muted
+    n = append(mut data, [21.5, 1.0, 0.0, 0.62, 0.41, 7.0, 3.0, 1.0, 65531.0, -1.0, 6.0, 0.0, 65533.0, -1.0, EXPEDITION])
+    let third = read(data[0usize..n])
+    assert body(data[0usize..n]) == 5usize && third.hour == 21.5 && third.region.x == 65539 && third.region.z == -5
+    assert third.trailhead.x == 6 && third.trailhead.z == -3 && third.hunger == 0.41 && third.cuts[0] == 0.0
+    assert animals(data[0usize..n]).len() == 0usize
+    // What is written now holds all of that, and more.
+    let mut w = vacant()
+    w.bands[3].cowed = 77.0
+    let told = Journey { day: 41, cuts: [0.0, 0.35, 1.0], ..third }
+    n = write(told, w, mut data, 5usize).to_usize()
+    let back = read(data[0usize..n])
+    assert n == 5usize + TAIL && body(data[0usize..n]) == 5usize && back.day == 41 && back.hour == 21.5 && back.muted
+    assert back.region.x == 65539 && back.region.z == -5 && back.trailhead.x == 6 && back.food == 7
+    assert back.cuts[0] == 0.0 && back.cuts[1] == 0.35 && back.cuts[2] == 1.0
+    let mut kept = [0.0; RECORD]
+    record(w, mut kept)
+    let found = animals(data[0usize..n])
+    for i in 0usize..RECORD {
+        assert found[i] == kept[i]
+    }
+    assert write(told, w, mut data[0usize..TAIL], 5usize) == 0 && write(told, w, mut data, 0usize) == 0
+}
+
+test "a save that makes no sense is turned down" {
+    let mut data = [0.0; 800]
+    let good = [21.5, 1.0, 0.0, 0.62, 0.41, 7.0, 3.0, 1.0, 65531.0, -1.0, 6.0, 0.0, 65533.0, -1.0, EXPEDITION]
+    let wrong = [vec2(0.0, 24.0), vec2(2.0, 0.5), vec2(3.0, 0.0), vec2(4.0, 1.5), vec2(5.0, -1.0), vec2(6.0, 0.5), vec2(11.0, 0.5)]
+    for w in wrong {
+        let n = append(mut data, good)
+        assert read(data[0usize..n]).region.realm == 0
+        data[5usize + w.x.trunc_i32().to_usize()] = w.y
+        assert read(data[0usize..n]).region.realm < 0
+    }
+    assert body([12.25]) == 0usize && body([12.25, 1.0]) == 0usize
+}

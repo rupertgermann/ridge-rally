@@ -1,0 +1,243 @@
+//! Red deer. Every measurement belongs to a mature stag, 1.2 metres at the
+//! withers. Hinds and calves are the same animal carried over to their own
+//! proportions, so one sculpture and one skeleton serve all three.
+
+use crate.{
+    Plan,
+    Zone,
+    blank,
+    quadruped,
+    pair,
+    face,
+    tail,
+    zone,
+    STAG,
+    HIND,
+    CALF,
+    BONES,
+    PELVIS,
+    LOIN,
+    CHEST,
+    NECK,
+    NAPE,
+    POLL,
+    HEAD,
+    JAW,
+    TAIL,
+    LIMBS,
+    UPPER,
+    EYE_L,
+    BELLY,
+    THROAT,
+}
+
+/// How a deer differs from the stag, as fractions of his measurements.
+@copy
+pub struct Build {
+    /// Trunk length and depth, its width, and the legs below the elbow.
+    pub trunk: f32,
+    pub width: f32,
+    pub leg: f32,
+    pub neck: f32,
+    pub head: f32,
+    /// Length of the face in front of the eyes, relative to the head.
+    pub muzzle: f32,
+    /// Thickness of the legs and of the neck.
+    pub bone: f32,
+    pub girth: f32,
+    /// Size of the eyes and ears, relative to the head.
+    pub eye: f32,
+    pub ear: f32,
+}
+
+pub fn build(form: i32) -> Build {
+    match form {
+        HIND => Build {
+            trunk: 0.86,
+            width: 0.8,
+            leg: 0.92,
+            neck: 0.92,
+            head: 0.87,
+            muzzle: 0.96,
+            bone: 0.82,
+            girth: 0.66,
+            eye: 1.08,
+            ear: 1.14,
+        },
+        CALF => Build {
+            trunk: 0.52,
+            width: 0.49,
+            leg: 0.76,
+            neck: 0.55,
+            head: 0.7,
+            muzzle: 0.66,
+            bone: 0.63,
+            girth: 0.42,
+            eye: 1.28,
+            ear: 1.18,
+        },
+        _ => Build {
+            trunk: 1.0,
+            width: 1.0,
+            leg: 1.0,
+            neck: 1.0,
+            head: 1.0,
+            muzzle: 1.0,
+            bone: 1.0,
+            girth: 1.0,
+            eye: 1.0,
+            ear: 1.0,
+        },
+    }
+}
+
+const ELBOW: f32 = 0.7
+
+const COLLAR: vec3 = vec3(0.44, 1.0, 0.0)
+
+const ATLAS: vec3 = vec3(0.885, 1.545, 0.0)
+
+/// Distance from the back of the skull to the front of the eye.
+const FACE: f32 = 0.17
+
+/// A point of the stag's head. `s` runs from the neck to the nose, `h` from
+/// the jaw to the brow and `z` to his right.
+pub fn skull(s: f32, h: f32, z: f32) -> vec3 {
+    ATLAS + vec3(0.8387 * s + 0.5446 * h, 0.8387 * h - 0.5446 * s, z)
+}
+
+/// The inverse of `skull`.
+pub fn profile(p: vec3) -> vec3 {
+    let v = p - ATLAS
+    vec3(0.8387 * v.x - 0.5446 * v.y, 0.5446 * v.x + 0.8387 * v.y, v.z)
+}
+
+fn is_head(bone: usize) -> bool {
+    bone >= HEAD && bone < TAIL || bone >= EYE_L && bone < BELLY
+}
+
+fn is_neck(bone: usize) -> bool {
+    bone >= NECK && bone < HEAD || bone == THROAT
+}
+
+fn torso(b: Build, p: vec3) -> vec3 {
+    vec3(p.x * b.trunk, min(p.y, ELBOW) * b.leg + max(p.y - ELBOW, 0.0) * b.trunk, p.z * b.width)
+}
+
+fn throat(b: Build, p: vec3) -> vec3 {
+    torso(b, COLLAR) + (p - COLLAR) * b.neck
+}
+
+/// Carry a point of the stag that belongs to a bone over to another build.
+pub fn carry(b: Build, bone: usize, p: vec3) -> vec3 {
+    if is_head(bone) {
+        let q = profile(p)
+        let s = min(q.x, FACE) + max(q.x - FACE, 0.0) * b.muzzle
+        return throat(b, ATLAS) + (skull(s, q.y, q.z) - ATLAS) * b.head
+    }
+    if is_neck(bone) {
+        return throat(b, p)
+    }
+    torso(b, p)
+}
+
+/// The inverse of `carry`: where on the stag a point of this deer would lie.
+pub fn trace(b: Build, bone: usize, p: vec3) -> vec3 {
+    if is_head(bone) {
+        let q = profile(ATLAS + (p - throat(b, ATLAS)) / b.head)
+        return skull(min(q.x, FACE) + max(q.x - FACE, 0.0) / b.muzzle, q.y, q.z)
+    }
+    if is_neck(bone) {
+        return COLLAR + (p - torso(b, COLLAR)) / b.neck
+    }
+    let rise = p.y - ELBOW * b.leg
+    vec3(p.x / b.trunk, ELBOW + min(rise, 0.0) / b.leg + max(rise, 0.0) / b.trunk, p.z / b.width)
+}
+
+/// How thick flesh on a bone is, as a fraction of the stag's.
+pub fn thickness(b: Build, bone: usize) -> f32 {
+    if is_head(bone) {
+        b.head
+    } else if is_neck(bone) {
+        b.girth
+    } else if bone >= LIMBS && bone < EYE_L && (bone - LIMBS) % 5usize > UPPER {
+        b.bone
+    } else {
+        b.trunk
+    }
+}
+
+fn stag() -> Plan {
+    let mut p = blank()
+    quadruped(mut p)
+    p.joint[PELVIS] = vec3(-0.47, 1.06, 0.0)
+    p.joint[LOIN] = vec3(-0.22, 1.09, 0.0)
+    p.joint[CHEST] = vec3(0.08, 1.07, 0.0)
+    p.joint[NECK] = COLLAR
+    p.joint[NAPE] = vec3(0.62, 1.17, 0.0)
+    p.joint[POLL] = vec3(0.775, 1.38, 0.0)
+    p.joint[HEAD] = ATLAS
+    p.joint[JAW] = skull(0.095, -0.02, 0.0)
+    p.nose = skull(0.42, -0.012, 0.0)
+    face(mut p, skull(0.158, 0.02, 0.06), skull(0.4, 0.12, 1.0) - ATLAS, 0.79, skull(0.04, 0.042, 0.062))
+    tail(mut p, vec3(-0.675, 1.075, 0.0), vec3(-0.018, -0.036, 0.0))
+    pair(mut p, true, [vec3(0.27, 1.09, 0.085), vec3(0.475, 0.885, 0.125), vec3(0.3, 0.705, 0.115), vec3(0.335, 0.4, 0.103), vec3(0.335, 0.118, 0.098)], vec3(0.39, 0.0, 0.098))
+    pair(mut p, false, [vec3(-0.42, 1.08, 0.06), vec3(-0.475, 0.985, 0.105), vec3(-0.295, 0.7, 0.135), vec3(-0.585, 0.455, 0.108), vec3(-0.562, 0.12, 0.1)], vec3(-0.51, 0.0, 0.1))
+    p.joint[BELLY] = vec3(-0.05, 0.76, 0.0)
+    p.joint[THROAT] = vec3(0.64, 1.02, 0.0)
+    p.walk = 1.25
+    p.trot = 3.4
+    p.gallop = 11.5
+    p.height = 1.2
+    p.reach = 0.65
+    p.tip = 0.05
+    p.girth = 0.2
+    zone(mut p, CHEST, vec3(0.12, 0.93, 0.0), vec3(0.38, 0.93, 0.0), 0.205, 1.75)
+    zone(mut p, LOIN, vec3(-0.28, 0.96, 0.0), vec3(0.06, 0.93, 0.0), 0.2, 1.1)
+    zone(mut p, PELVIS, vec3(-0.58, 0.95, 0.0), vec3(-0.36, 0.98, 0.0), 0.175, 0.85)
+    zone(mut p, NECK, vec3(0.46, 1.03, 0.0), vec3(0.62, 1.17, 0.0), 0.15, 1.25)
+    zone(mut p, NAPE, vec3(0.63, 1.19, 0.0), vec3(0.85, 1.48, 0.0), 0.1, 1.4)
+    zone(mut p, HEAD, skull(0.05, -0.005, 0.0), skull(0.35, -0.015, 0.0), 0.075, 1.9)
+    p
+}
+
+pub fn deer(form: i32) -> Plan {
+    let b = build(form)
+    let mut p = stag()
+    for i in 0usize..BONES {
+        p.joint[i] = carry(b, i, p.joint[i])
+    }
+    for i in 0usize..4usize {
+        p.sole[i] = carry(b, LIMBS, p.sole[i])
+    }
+    for i in 0usize..p.zone_count {
+        let z = p.zones[i]
+        p.zones[i] = Zone {
+            a: carry(b, z.bone, z.a),
+            b: carry(b, z.bone, z.b),
+            radius: z.radius * thickness(b, z.bone),
+            ..z,
+        }
+    }
+    p.nose = carry(b, HEAD, p.nose)
+    p.height = torso(b, vec3(0.0, p.height, 0.0)).y
+    p.reach *= b.trunk
+    p.tip *= b.trunk
+    p.girth *= b.width
+    if form == CALF {
+        p.walk = 1.0
+        p.trot = 2.8
+        p.gallop = 9.0
+    }
+    p
+}
+
+test "a point carried to another deer and back has not moved" {
+    for form in STAG..CALF + 1 {
+        let b = build(form)
+        for bone in [CHEST, NAPE, HEAD, LIMBS] {
+            let p = vec3(0.6, 0.55 + 0.2 * bone.to_f32() / 4.0, 0.07)
+            assert (trace(b, bone, carry(b, bone, p)) - p).len() < 0.0001
+        }
+    }
+}

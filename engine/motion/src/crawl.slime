@@ -1,0 +1,474 @@
+//! How a spider moves: eight planted feet, a body slung between them, and
+//! nothing in between. It stands dead still, or it is already there.
+
+use anatomy.{Plan, BONES, PROSOMA, ABDOMEN, LEGS, FANG_L, PALP_L}
+
+use anatomy.spider.{limb, LINK, TREAD}
+
+use sandbox.{Game}
+
+use crate.{
+    Rig,
+    Drive,
+    Bone,
+    turned,
+    DRINK,
+    REST,
+    SLEEP,
+    STALK,
+    THREAT,
+    STRIKE,
+    FLINCH,
+    FEED,
+    ROOT,
+    DEAD,
+}
+
+use crate.foothold.{foothold}
+
+/// Share of a stride that a foot spends in the air.
+const SWING: f32 = 0.44
+
+/// The slowest that legs in the air may cycle, in strides a second. It keeps
+/// steps quick however slowly the spider creeps, and stops it dead.
+const HASTE: f32 = 2.7
+
+/// How far a foot may stand from its resting place before it is put right.
+const STRAY: f32 = 0.17
+
+/// Height of the axis of the trunk in the rest pose.
+const KEEL: vec3 = vec3(0.04, 0.31, 0.0)
+
+/// Everything about the body that an act can change.
+@copy
+struct Pose {
+    /// Trunk offset along, above and across its own axes.
+    shift: vec3,
+    /// Nose up, turned to the right, rolled to the right.
+    turn: vec3,
+    /// How far the first and second pairs of legs are raised.
+    arms: vec2,
+    fangs: f32,
+    palps: f32,
+    /// How far the feet are drawn in under the body.
+    tuck: f32,
+}
+
+/// What a spider remembers from one step to the next.
+@copy
+pub struct Crawl {
+    seat: vec3,
+    heading: vec2,
+    /// Position in the stride. Diagonal fours of legs take half each.
+    phase: f32,
+    time: f32,
+    pace: f32,
+    foot: [vec3; 8],
+    from: [vec3; 8],
+    goal: [vec3; 8],
+    /// Progress of each foot through the air. At 1 it stands.
+    step: [f32; 8],
+    /// Height and the two slopes of the ground as the feet feel it.
+    bed: vec3,
+    pose: Pose,
+}
+
+fn mixed(a: Pose, b: Pose, t: f32) -> Pose {
+    Pose {
+        shift: mix(a.shift, b.shift, t),
+        turn: mix(a.turn, b.turn, t),
+        arms: mix(a.arms, b.arms, t),
+        fangs: mix(a.fangs, b.fangs, t),
+        palps: mix(a.palps, b.palps, t),
+        tuck: mix(a.tuck, b.tuck, t),
+    }
+}
+
+fn pitched(b: Bone, a: f32) -> Bone {
+    Bone { x: b.x * a.cos() + b.y * a.sin(), y: b.y * a.cos() - b.x * a.sin(), ..b }
+}
+
+fn yawed(b: Bone, a: f32) -> Bone {
+    Bone { x: b.x * a.cos() + b.z * a.sin(), z: b.z * a.cos() - b.x * a.sin(), ..b }
+}
+
+fn rolled(b: Bone, a: f32) -> Bone {
+    Bone { y: b.y * a.cos() + b.z * a.sin(), z: b.z * a.cos() - b.y * a.sin(), ..b }
+}
+
+fn chance(seed: u32, n: i32) -> f32 {
+    let mut h = seed.wrapping_mul(2654435761u32) ^ n.to_u32().wrapping_mul(2246822519u32)
+    h = (h ^ h >> 15u32).wrapping_mul(3266489917u32)
+    ((h ^ h >> 14u32) & 65535u32).to_f32() / 65535.0
+}
+
+/// The ground a foot can use near height `y`: the floor of a passage, or
+/// open country if the spider has come out of its hole.
+fn floor_near(g: Game, h: [f32], p: vec2, y: f32, reach: f32) -> f32 {
+    let below = foothold(g, h, true, p)
+    if abs(below - y) < reach {
+        return below
+    }
+    let above = foothold(g, h, false, p)
+    if abs(above - y) < reach {
+        above
+    } else {
+        y
+    }
+}
+
+fn aim(d: Drive) -> Pose {
+    let still = Pose {
+        shift: vec3(0.0),
+        turn: vec3(0.0),
+        arms: vec2(0.0),
+        fangs: 0.0,
+        palps: 0.0,
+        tuck: 0.0,
+    }
+    let away = d.look - d.at
+    let across = away.z * d.dir.x - away.x * d.dir.y
+    let ahead = away.x * d.dir.x + away.z * d.dir.y
+    let gaze = d.heed * vec3(clamp(0.5 * atan2(away.y - 0.4 * d.scale, away.len() + 0.1), -0.1, 0.3), clamp(atan2(across, ahead), -0.6, 0.6) * 0.55, 0.0)
+    let calm = Pose { turn: gaze, ..still }
+    match d.act {
+        REST | SLEEP => Pose { shift: vec3(0.0, -0.11, 0.0), tuck: 0.27, ..still },
+        STALK => Pose { shift: vec3(0.0, -0.075, 0.0), arms: vec2(0.1, 0.0), ..calm },
+        DRINK | FEED | ROOT => Pose {
+            shift: vec3(0.03, -0.05, 0.0),
+            turn: vec3(-0.2, 0.0, 0.0),
+            fangs: 0.25 + 0.3 * sin(d.clock * 5.3),
+            palps: 0.7,
+            ..still,
+        },
+        THREAT => Pose {
+            shift: vec3(-0.07, 0.07, 0.0),
+            turn: gaze * vec3(0.3, 1.0, 0.0) + vec3(0.52, 0.0, 0.03 * sin(d.clock * 2.7)),
+            arms: vec2(1.0, 0.78),
+            fangs: 0.9 + 0.1 * sin(d.clock * 4.1),
+            palps: 1.0,
+            tuck: 0.0,
+        },
+        STRIKE => {
+            let t = d.clock / if d.span > 0.0 {
+                d.span
+            } else {
+                0.6
+            }
+            let coil = smoothstep(0.0, 0.2, t) * smoothstep(0.36, 0.24, t)
+            let leap = smoothstep(0.24, 0.38, t) * smoothstep(1.0, 0.6, t)
+            let bite = smoothstep(0.34, 0.44, t) * smoothstep(0.8, 0.6, t)
+            Pose {
+                shift: vec3(0.23 * leap - 0.1 * coil, 0.03 * coil - 0.05 * leap, 0.0),
+                turn: vec3(0.34 * coil + 0.12 * leap - 0.26 * bite, gaze.y, 0.0),
+                arms: vec2(max(coil, 0.42 * leap * (1.0 - bite)), 0.6 * coil),
+                fangs: max(coil, leap) - 1.5 * bite,
+                palps: max(coil, leap),
+                tuck: 0.0,
+            }
+        },
+        FLINCH => {
+            let jolt = smoothstep(0.0, 0.05, d.clock) * smoothstep(0.45, 0.08, d.clock)
+            let push = vec2(d.blow.x * d.dir.x + d.blow.z * d.dir.y, d.blow.z * d.dir.x - d.blow.x * d.dir.y)
+            Pose {
+                shift: vec3(0.13 * push.x, -0.09, 0.13 * push.y) * jolt,
+                turn: vec3(0.16 * push.x, 0.0, 0.22 * push.y) * jolt,
+                arms: vec2(0.35, 0.15) * jolt,
+                fangs: 0.6 * jolt,
+                palps: jolt,
+                tuck: 0.0,
+            }
+        },
+        DEAD => {
+            // The legs lose their pressure, the trunk drops and tips over,
+            // and every joint folds.
+            let side = if d.blow.z * d.dir.x - d.blow.x * d.dir.y < 0.0 {
+                -1.0
+            } else {
+                1.0
+            }
+            let sink = smoothstep(0.0, 0.35, d.clock)
+            let over = smoothstep(0.3, 1.0, d.clock)
+            Pose {
+                shift: vec3(0.0, mix(-0.12 * sink, -0.095, over) + 0.44 * over * (1.0 - over), 0.16 * over * side),
+                turn: vec3(0.0, 0.0, 2.8 * over * side),
+                arms: vec2(0.0),
+                fangs: 0.45 * over,
+                palps: 0.3 * over,
+                tuck: 0.0,
+            }
+        },
+        _ => calm,
+    }
+}
+
+// Fit a plane to the feet. A foot in the air counts where it will land.
+fn feel(c: Crawl, x: vec3, z: vec3) -> vec3 {
+    let mut mid = vec3(0.0)
+    for i in 0usize..8usize {
+        let q = c.goal[i] - c.seat
+        mid += vec3(dot(q, x), q.y, dot(q, z)) / 8.0
+    }
+    let mut lean = vec2(0.0)
+    let mut wide = vec2(0.0001)
+    for i in 0usize..8usize {
+        let q = c.goal[i] - c.seat
+        let v = vec3(dot(q, x), q.y, dot(q, z)) - mid
+        lean += vec2(v.x * v.y, v.z * v.y)
+        wide += vec2(v.x * v.x, v.z * v.z)
+    }
+    let slope = clamp(lean / wide, vec2(-0.9), vec2(0.9))
+    vec3(mid.y - slope.x * mid.x - slope.y * mid.z, slope.x, slope.y)
+}
+
+// The ground under the spider as a frame: forward, away from it and right.
+fn footing(c: Crawl, d: Drive) -> Bone {
+    let x = vec3(d.dir.x, 0.0, d.dir.y)
+    let z = vec3(-d.dir.y, 0.0, d.dir.x)
+    let up = (vec3(0.0, 1.0, 0.0) - x * c.bed.y - z * c.bed.z).normalize()
+    let fore = (x - up * dot(x, up)).normalize()
+    Bone { x: fore, y: up, z: cross(fore, up), p: d.at + vec3(0.0, c.bed.x, 0.0) }
+}
+
+/// Decide when each foot leaves the ground and where it comes down.
+/// `travel` and `spin` are how the trunk moved over the last frame.
+fn walk(mut c: Crawl, mut fell: u32, d: Drive, g: Game, h: [f32], travel: vec3, spin: f32, dt: f32) {
+    let k = d.scale
+    let ground = footing(c, d)
+    let speed = travel.len() + abs(spin) * 0.75 * k
+    let stride = k * clamp(0.22 + 0.17 * speed / k, 0.22, 0.64)
+    let moving = speed > 0.06 * k
+    // At rest one foot shifts now and then, to a new spot near its old one.
+    let beat = floor(c.time * 0.37)
+    let turn = beat.trunc_i32()
+    let restless = (chance(d.seed, turn) * 14.0).trunc_i32()
+    let fidget = c.time * 0.37 - beat < dt * 0.4
+    let mut home = [vec3(0.0); 8]
+    let mut rate = speed / stride
+    for i in 0usize..8usize {
+        let n = i.to_i32()
+        let sway = vec3(chance(d.seed, n * 7 + turn) - 0.5, 0.0, chance(d.seed, n * 13 + 5 + turn) - 0.5) * 0.09
+        let rest = limb(i)[4] * (1.0 - c.pose.tuck) + sway
+        home[i] = ground.p + turned(ground, rest * (vec3(1.0, 0.0, 1.0) * k))
+        if c.step[i] < 1.0 || !moving && (c.foot[i] - home[i]).xz.len() > STRAY * k {
+            rate = max(rate, HASTE)
+        }
+    }
+    c.phase = fract(c.phase + rate * dt)
+    let beats = max(rate, HASTE)
+    for i in 0usize..8usize {
+        if c.step[i] >= 1.0 {
+            let away = (c.foot[i] - home[i]).xz.len()
+            // Diagonal fours take turns, and hind feet lead each wave.
+            let pair = i / 2usize
+            let wait = fract(c.phase - ((pair + i) % 2usize).to_f32() * 0.5 - 0.04 * (3usize - pair).to_f32())
+            let due = wait < 0.2 && (moving || away > STRAY * k)
+            if !due && away < 0.4 * k && !(fidget && restless == i.to_i32()) {
+                continue
+            }
+            c.step[i] = 0.0
+            c.from[i] = c.foot[i]
+        }
+        // Aim ahead, so that the trunk is over the foot halfway through
+        // its time on the ground.
+        let arm = home[i] - ground.p
+        let drift = travel + vec3(-arm.z, 0.0, arm.x) * spin
+        let ahead = drift * (((1.0 - c.step[i]) * SWING + 0.5 * (1.0 - SWING)) / beats)
+        let q = home[i] + ahead * min(1.0, 0.3 * k / max(0.001, ahead.len()))
+        let bed = ground.p.y - dot((q - ground.p).xz, ground.y.xz) / ground.y.y
+        c.goal[i] = vec3(q.x, floor_near(g, h, q.xz, bed, 0.75 * k), q.z)
+        c.step[i] = min(1.0, c.step[i] + beats * dt / SWING)
+        let t = c.step[i]
+        let lift = k * (0.06 + 0.02 * min(3.0, speed)) + 0.6 * max(0.0, c.goal[i].y - c.from[i].y)
+        c.foot[i] = mix(c.from[i], c.goal[i], smoothstep(0.0, 1.0, t)) + vec3(0.0, lift * 4.0 * t * (1.0 - t), 0.0)
+        if t >= 1.0 {
+            fell |= 1u32 << i.to_u32()
+        }
+    }
+}
+
+// Carry a direction fixed in the resting leg into the posed one. Both are
+// given by the link itself and the plane the leg bends in.
+fn carried(rest: vec3, flat: vec3, link: vec3, plane: vec3, v: vec3) -> vec3 {
+    link * dot(rest, v) + plane * dot(flat, v) + cross(link, plane) * dot(cross(rest, flat), v)
+}
+
+/// Slopes of the four links of a leg clenched over the sternum. A spider
+/// opens its legs with blood pressure, so this is where they end without it.
+const CLENCHED: [f32; 4] = [-0.42, -1.95, -3.05, -4.1]
+
+/// Fold one leg so that its claws reach `tip`. The femur always rises to a
+/// high knee, and the last joints curl as the foot comes closer. `clench`
+/// takes the leg from there to its curl in death.
+fn bend(mut r: Rig, leg: usize, trunk: Bone, hip: vec3, tip: vec3, level: f32, clench: f32) {
+    let k = r.scale
+    let link = LINK[leg / 2usize]
+    let rest = limb(leg)
+    let up = trunk.y
+    let to = tip - hip
+    let flat = to - up * dot(to, up)
+    let out = flat / max(0.0001, flat.len())
+    let q = vec2(flat.len(), dot(to, up)) - vec2(level.cos(), -level.sin()) * (link[3] * k)
+    let natural = (rest[3] - rest[0]).len() * k
+    let a = link[0] * k
+    let b = link[1] * k
+    let c = link[2] * k
+    let curl = clamp(0.28 + 1.9 * (1.0 - q.len() / natural), 0.03, 2.1)
+    let far = sqrt(b * b + c * c + 2.0 * b * c * curl.cos())
+    let long = clamp(q.len(), abs(a - far) + 0.001 * k, (a + far) * 0.999)
+    let femur = atan2(q.y, q.x) + acos(clamp((a * a + long * long - far * far) / (2.0 * a * long), -1.0, 1.0))
+    let end = q * (long / max(0.0001, q.len()))
+    let knee = vec2(femur.cos(), femur.sin()) * a
+    let tibia = atan2(end.y - knee.y, end.x - knee.x) + atan2(c * curl.sin(), b + c * curl.cos())
+    let reaching = [femur, tibia, tibia - curl, -level]
+    let spread = vec3(rest[4].x - rest[0].x, 0.0, rest[4].z - rest[0].z).normalize()
+    let still = cross(spread, vec3(0.0, 1.0, 0.0))
+    let away = mix(out, turned(trunk, spread), clench).normalize()
+    let plane = cross(away, up)
+    let mut at = hip
+    for i in 0usize..4usize {
+        let was = (rest[i + 1usize] - rest[i]) / link[i]
+        let slope = mix(reaching[i], CLENCHED[i], clench)
+        let now = away * slope.cos() + up * slope.sin()
+        r.bone[LEGS + leg * 4usize + i] = Bone {
+            x: carried(was, still, now, plane, vec3(1.0, 0.0, 0.0)),
+            y: carried(was, still, now, plane, vec3(0.0, 1.0, 0.0)),
+            z: carried(was, still, now, plane, vec3(0.0, 0.0, 1.0)),
+            p: at,
+        }
+        at += now * (link[i] * k)
+    }
+    r.feet[leg] = at
+}
+
+/// A spider yet to touch the ground.
+pub fn aloft() -> Crawl {
+    Crawl {
+        seat: vec3(0.0),
+        heading: vec2(1.0, 0.0),
+        phase: 0.0,
+        time: 0.0,
+        pace: 0.0,
+        foot: [vec3(0.0); 8],
+        from: [vec3(0.0); 8],
+        goal: [vec3(0.0); 8],
+        step: [1.0; 8],
+        bed: vec3(0.0),
+        pose: Pose { shift: vec3(0.0), turn: vec3(0.0), arms: vec2(0.0), fangs: 0.0, palps: 0.0, tuck: 0.0 },
+    }
+}
+
+pub fn land(mut c: Crawl, d: Drive, g: Game, h: [f32]) {
+    let x = vec3(d.dir.x, 0.0, d.dir.y)
+    let z = vec3(-d.dir.y, 0.0, d.dir.x)
+    for i in 0usize..8usize {
+        let rest = limb(i)[4] * d.scale
+        let q = d.at + x * rest.x + z * rest.z
+        c.goal[i] = vec3(q.x, floor_near(g, h, q.xz, d.at.y, 0.9 * d.scale), q.z)
+        c.foot[i] = c.goal[i]
+        c.step[i] = 1.0
+    }
+    c.seat = d.at
+    c.heading = d.dir
+    c.phase = 0.0
+    c.time = chance(d.seed, 1) * 40.0
+    c.pace = d.speed
+    c.bed = feel(c, x, z)
+    c.pose = aim(d)
+}
+
+pub fn animate(mut r: Rig, p: Plan, d: Drive, g: Game, h: [f32], dt: f32) {
+    let k = d.scale
+    r.scale = k
+    r.velocity = vec3(d.dir.x, 0.0, d.dir.y) * d.speed
+    r.fell = 0u32
+    if (d.at - r.crawl.seat).len() > 1.2 * k {
+        land(mut r.crawl, d, g, h)
+    }
+    let x = vec3(d.dir.x, 0.0, d.dir.y)
+    let z = vec3(-d.dir.y, 0.0, d.dir.x)
+    let tick = max(dt, 0.0001)
+    // Feet answer to where the trunk really went, not to what it intended.
+    let travel = (d.at - r.crawl.seat) * vec3(1.0, 0.0, 1.0) / tick
+    let spin = (r.crawl.heading.x * d.dir.y - r.crawl.heading.y * d.dir.x) / tick
+    r.crawl.seat = d.at
+    r.crawl.heading = d.dir
+    r.crawl.time += dt
+    let quick = if d.act == STRIKE || d.act == FLINCH || d.act == DEAD {
+        40.0
+    } else {
+        11.0
+    }
+    r.crawl.pose = mixed(r.crawl.pose, aim(d), 1.0 - exp(-quick * dt))
+    if d.act != DEAD {
+        walk(mut r.crawl, mut r.fell, d, g, h, travel, spin, dt)
+    }
+    r.crawl.bed = mix(r.crawl.bed, feel(r.crawl, x, z), 1.0 - exp(-13.0 * dt))
+    r.crawl.pace += (travel.len() - r.crawl.pace) * (1.0 - exp(-7.0 * dt))
+    let c = r.crawl
+    let time = c.time
+    let pose = c.pose
+    let alive = if d.act == DEAD {
+        smoothstep(2.6, 0.2, d.clock)
+    } else {
+        1.0
+    }
+    // The trunk rides on the plane of the feet. It rears a little as it
+    // bolts, dips as it stops dead, and rocks with every four footfalls.
+    let run = min(1.0, travel.len() / (2.0 * k))
+    let surge = clamp((travel.len() - c.pace) / k, -2.0, 2.0)
+    let level = footing(c, d)
+    let bob = vec3(0.0, 0.007 * run * sin(c.phase * 12.566371) - 0.022 * run + 0.0025 * alive * sin(time * 1.7), 0.0)
+    let shift = (vec3(KEEL.x, KEEL.y, 0.0) + pose.shift + bob) * k
+    let tilt = pose.turn + vec3(0.055 * surge, 0.0, 0.018 * run * sin(c.phase * 6.2831853))
+    let trunk = rolled(pitched(yawed(Bone { p: level.p + turned(level, shift), ..level }, tilt.y), tilt.x), tilt.z)
+    let seat = |v: vec3| trunk.p + turned(trunk, (v - KEEL) * k)
+    for i in 0usize..BONES {
+        r.bone[i] = Bone { p: seat(p.joint[i]), ..trunk }
+    }
+    // The abdomen hangs from a thread: it trails, sags and slowly pumps.
+    let pump = 1.0 + 0.009 * alive * sin(time * 3.1 + 0.6 * sin(time * 0.7))
+    let trail = pitched(yawed(r.bone[ABDOMEN], -0.05 * clamp(spin, -3.0, 3.0)), -0.72 * max(0.0, pose.turn.x) - 0.05 * surge + 0.012 * alive * sin(time * 1.3))
+    r.bone[ABDOMEN] = Bone { x: trail.x, y: trail.y * pump, z: trail.z * pump, p: trail.p }
+    for side in 0usize..2usize {
+        let s = side.to_f32() * 2.0 - 1.0
+        let gnash = pose.fangs + 0.03 * alive * sin(time * 2.3 + s)
+        r.bone[FANG_L + side] = pitched(yawed(r.bone[FANG_L + side], 0.34 * max(0.0, gnash) * s), 0.55 * gnash)
+        // Palps never rest. They tap the ground in turn and fly up in anger.
+        let tap = max(0.0, sin(time * (3.4 + 5.0 * run) + 1.6 * s + 2.0 * sin(time * 0.43)))
+        r.bone[PALP_L + side] = pitched(yawed(r.bone[PALP_L + side], (0.25 * pose.palps - 0.06 * tap) * s), 0.62 * pose.palps + 0.17 * tap * alive)
+    }
+    for leg in 0usize..8usize {
+        let pair = leg / 2usize
+        let s = (leg % 2usize).to_f32() * 2.0 - 1.0
+        let hip = r.bone[LEGS + leg * 4usize].p
+        let raise = if pair == 0usize {
+            c.pose.arms.x
+        } else if pair == 1usize {
+            c.pose.arms.y
+        } else {
+            0.0
+        }
+        let wave = 0.035 * sin(time * 2.9 + leg.to_f32() * 1.9)
+        let high = if pair == 0usize {
+            vec3(0.52, 0.6 + wave, 0.34 * s)
+        } else {
+            vec3(0.3, 0.46 + wave, 0.62 * s)
+        }
+        let clench = if d.act == DEAD {
+            // The legs give way one after another, then shiver until they lock.
+            let late = 0.05 + 0.2 * chance(d.seed, leg.to_i32() + 90)
+            let shut = 0.8 * smoothstep(late, late + 0.55, d.clock) + 0.2 * smoothstep(0.7, 2.6, d.clock)
+            shut + 0.06 * sin(d.clock * (21.0 + leg.to_f32() * 3.1)) * shut * smoothstep(2.4, 0.9, d.clock)
+        } else {
+            0.0
+        }
+        let raised = hip + turned(trunk, high * k)
+        bend(mut r, leg, trunk, hip, mix(c.foot[leg], raised, raise), mix(TREAD, -0.55, raise), clench)
+        if raise > 0.6 {
+            // It comes down wherever the body stands by then.
+            r.crawl.step[leg] = 1.0
+            r.crawl.foot[leg] = r.crawl.goal[leg]
+        }
+    }
+}

@@ -1,0 +1,131 @@
+//! The trunk rides on its legs. Shoulders and hips each find their own height
+//! and the spine between them bends to suit.
+
+use anatomy.{Plan, PELVIS, LOIN, CHEST, LIMBS, GIRDLE, UPPER, FOOT}
+
+use crate.{Bone, Rig, Drive, turned, level}
+
+use crate.acts.{quiver}
+
+use crate.frame.{slant, pitch, yaw, roll, hang, ease, follow, ramp}
+
+use crate.gait.{Beat}
+
+use crate.legs.{PLANTED, SWINGING, extent, girdle, shrug}
+
+/// Follow the terrain a little ahead of the body, so that smoothing out its
+/// creases leaves no lag on a climb.
+pub fn feel(mut r: Rig, p: Plan, root: Bone, h: [f32], dt: f32) {
+    let lead = r.velocity * 0.1
+    let base = root.p + lead
+    let fore = level(r, h, (base + root.x * girdle(p, 0usize, r.scale)).xz)
+    let hind = level(r, h, (base + root.x * girdle(p, 2usize, r.scale)).xz)
+    let near = level(r, h, (base + root.z * 0.3).xz)
+    let off = level(r, h, (base - root.z * 0.3).xz)
+    let e = ease(20.0, dt)
+    let last = r.ground
+    let was = r.grounding
+    follow(e, mut r.ground.x, mut r.grounding.x, mix(fore, root.p.y, r.afloat))
+    follow(e, mut r.ground.y, mut r.grounding.y, mix(hind, root.p.y - 0.05 * p.height * r.scale, r.afloat))
+    follow(e, mut r.ground.z, mut r.grounding.z, (near - off) / 0.6 * (1.0 - r.afloat))
+    // Legs can push a body up but nothing pulls it down faster than it falls.
+    let fall = min(was.xy, vec2(0.0)) - vec2(9.81 * dt)
+    if r.grounding.x < fall.x {
+        r.grounding.x = fall.x
+        r.ground.x = last.x + fall.x * dt
+    }
+    if r.grounding.y < fall.y {
+        r.grounding.y = fall.y
+        r.ground.y = last.y + fall.y * dt
+    }
+}
+
+/// How far a girdle that would ride at `y` must come down for its feet to stay
+/// in reach. It gives way as each foot comes down and recovers as it leaves.
+fn sink(r: Rig, p: Plan, first: usize, y: f32, up: f32) -> f32 {
+    let s = r.scale
+    let mut drop = 0.0
+    for k in first..first + 2usize {
+        let f = r.foot[k]
+        let share = if f.mode == PLANTED {
+            1.0
+        } else if f.mode == SWINGING {
+            max(ramp(0.45, 1.0, f.t), ramp(0.3, 0.0, f.t))
+        } else {
+            0.0
+        }
+        let j = LIMBS + k * 5usize
+        let long = (0.98 * extent(p, k) + 0.6 * (p.sole[k] - p.joint[j + FOOT]).len()) * s
+        // The blade reaches after the foot before the leg does.
+        let blade = if first == 0usize {
+            let way = f.away + vec3(0.0, f.floor - y, 0.0)
+            turned(pitch(r.bone[CHEST], shrug(p, k, r.bone[CHEST], way)), (p.joint[j + UPPER] - p.joint[j]) * s)
+        } else {
+            vec3(0.0)
+        }
+        let flat = (f.away - blade).xz.len_sq()
+        let high = f.floor + sqrt(max(long * long - flat, 0.3 * long * long)) - blade.y
+        drop = max(drop, share * (y - high))
+    }
+    // Beyond this a foot left behind has to catch up instead.
+    min(drop, 0.16 * p.height * s + up)
+}
+
+pub fn carry(mut r: Rig, p: Plan, d: Drive, root: Bone, beat: Beat, dt: f32) {
+    let s = r.scale
+    let pose = r.pose
+    let g = r.gait
+    let leg = r.leg * s
+    let still = Bone {
+        x: vec3(1.0, 0.0, 0.0),
+        y: vec3(0.0, 1.0, 0.0),
+        z: vec3(0.0, 0.0, 1.0),
+        p: vec3(0.0),
+    }
+    let loin = p.joint[LOIN]
+    let hip = p.joint[LIMBS + 10usize + UPPER]
+    let blade = p.joint[LIMBS + GIRDLE]
+    let barrel = (p.zones[0].a + p.zones[0].b) * 0.5
+    // Bend the spine about the loin, then find the pitch that puts hips and
+    // shoulders at the heights their legs give them.
+    let flex = pose.arch - 0.5 * g.flex * (beat.sin.z + beat.sin.w)
+    let tuck = 0.55 * flex
+    let hump = -0.45 * flex
+    let hips = turned(pitch(still, tuck), hip - loin)
+    let chest = p.joint[CHEST] - loin
+    let shoulders = chest + turned(pitch(still, hump), blade - p.joint[CHEST])
+    let line = (shoulders - hips).xy
+    let long = line.len()
+    let up = g.rise * leg * ramp(p.trot * 0.6, p.trot * 2.0, r.velocity.len())
+    let low = r.ground.y + (hip.y + pose.hind * p.height) * s + beat.hind + up
+    let high = r.ground.x + (blade.y + pose.fore * p.height) * s + beat.fore + up
+    // Muscles take their time to straighten a leg again, so that a climb is
+    // made in a steady crouch.
+    let last = r.sunk * exp(-(2.0 + r.tempo) * dt)
+    r.sunk = vec2(max(sink(r, p, 0usize, high, up), last.x), max(sink(r, p, 2usize, low, up), last.y))
+    let high = high - r.sunk.x - r.bow
+    let low = low - r.sunk.y
+    let slope = slant(clamp((high - low) / (long * s), -0.95, 0.95))
+    let rise = slope - atan2(line.y, line.x)
+    let middle = (0.5 * (hip.x + blade.x) + pose.shift * p.height) * s
+    let anchor = root.p + root.x * (middle - 0.5 * long * s * slope.cos()) + vec3(0.0, low - root.p.y, 0.0)
+    let left = 0.5 * g.sway * leg
+    let slide = vec2(left * (beat.cos.y - beat.cos.x), left * (beat.cos.w - beat.cos.z))
+    let heading = yaw(root, (slide.x - slide.y) / (long * s))
+    // No back tips past upright, however it got there.
+    let keel = pitch(heading, min(rise + pose.rear, 1.4))
+    let core = anchor + root.z * (0.5 * (slide.x + slide.y) + pose.sway * p.height * s) + turned(keel, barrel - loin - hips) * s
+    let shiver = |lag: f32| 0.42 * quiver(d, pose.shake, p.height * s, lag)
+    // Standing legs take up most of a slope to the side. Nothing else does.
+    let bank = 0.45 * r.leaning - atan2(r.ground.z, 1.0) * mix(0.35, 1.0, max(pose.limp, r.down))
+    let base = roll(keel, pose.roll + bank)
+    let dip = 0.5 * g.roll
+    let turn = 0.5 * g.twist
+    let bow = 0.5 * (pose.bend + r.leaning)
+    let mid = Bone { p: core + turned(base, loin - barrel) * s, ..roll(base, shiver(0.13)) }
+    let rear = roll(yaw(pitch(base, tuck), turn * (beat.sin.w - beat.sin.z) - bow), dip * (beat.cos.z - beat.cos.w) + shiver(0.18))
+    let front = roll(yaw(pitch(base, hump), turn * (beat.sin.y - beat.sin.x) * 0.5 + bow), dip * (beat.cos.x - beat.cos.y) + shiver(0.08))
+    r.bone[LOIN] = mid
+    r.bone[PELVIS] = Bone { p: mid.p - turned(rear, loin - p.joint[PELVIS]) * s, ..rear }
+    r.bone[CHEST] = hang(front, mid, chest * s)
+}

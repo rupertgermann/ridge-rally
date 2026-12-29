@@ -1,0 +1,276 @@
+//! What the renderer needs to know about animals: which ones are worth
+//! drawing, how finely, and where every bone has gone.
+
+use anatomy.{Plan, plan, FORMS, PELVIS, CHEST, WOLF, BOAR, BEAR, FOX, HARE, SPIDER}
+
+use sandbox.{Game}
+
+use motion.{Rig, Drive, animate, settle, write}
+
+use crate.valley.{ramp}
+
+use crate.water.{apparent}
+
+/// Animals alive at once, one row of the bone texture each.
+pub const HEADS: usize = 24
+
+/// Floats per row: three texels for each of forty bones, six that describe
+/// the individual, one for each foot and one for the ground around it.
+pub const ROW: usize = 540
+
+/// Floats per entry of the draw list.
+pub const PART: usize = 8
+
+/// Guard hairs in the list of a form, matched by fauna/src/pack.slime.
+const HAIRS: f32 = 65536.0
+
+/// Shells of fur over the whole picture that a frame has time for.
+const FUR: f32 = 22.0
+
+// Passes an entry takes part in.
+const SHADE: i32 = 1
+
+const MIRROR: i32 = 2
+
+const SCENE: i32 = 4
+
+/// The look of one individual.
+@copy
+pub struct Guise {
+    pub tint: vec3,
+    /// How strongly its eyes throw light back at night.
+    pub shine: f32,
+    pub wet: f32,
+    /// Wound in the rest pose, its radius and how fresh it is.
+    pub wound: vec3,
+    pub spread: f32,
+    pub blood: f32,
+    /// Fur length: winter coat, raised hackles.
+    pub loft: f32,
+    /// Share of the sunlight that the ground around it throws back.
+    pub earth: vec3,
+}
+
+/// What the sculptor found out about a form.
+@copy
+pub struct Figure {
+    /// How far each level of detail strays from the full hide, in metres.
+    /// All zero until the model has arrived.
+    pub error: [f32; 4],
+    /// Average length of the coat in metres.
+    pub coat: f32,
+}
+
+pub struct Herd {
+    pub rigs: [Rig; 24],
+    pub figures: [Figure; 10],
+    /// Pixels that one metre covers at a distance of one metre.
+    pub lens: f32,
+    /// Share of the fur that this computer can afford, up to 1.
+    pub quality: f32,
+    pub plans: [Plan; 10],
+    // Identity behind each rig, so a newcomer never blends out of the pose
+    // of the animal that had the row before it.
+    seeds: [u32; 24],
+}
+
+pub fn open(mut s: Herd) {
+    for i in 0usize..FORMS.to_usize() {
+        s.plans[i] = plan(i.to_i32())
+    }
+    for i in 0usize..HEADS {
+        s.rigs[i].form = 0
+        s.seeds[i] = 0u32
+    }
+}
+
+pub fn advance(mut s: Herd, i: usize, d: Drive, g: Game, h: [f32], dt: f32) {
+    if d.form == 0 {
+        s.rigs[i].form = 0
+        return
+    }
+    let form = d.form.to_usize()
+    if s.rigs[i].form != d.form || s.seeds[i] != d.seed {
+        s.seeds[i] = d.seed
+        settle(mut s.rigs[i], s.plans[form], d, g, h)
+    } else {
+        animate(mut s.rigs[i], s.plans[form], d, g, h, dt)
+    }
+}
+
+/// Accept a sculpted form. Its animals stay out of sight until then.
+pub fn admit(mut s: Herd, form: i32, figure: Figure) {
+    s.figures[form.to_usize()] = figure
+}
+
+fn visible(s: Herd, i: usize) -> bool {
+    s.rigs[i].form != 0 && s.figures[s.rigs[i].form.to_usize()].error[3] > 0.0
+}
+
+/// Trunks of the four nearest animals, for the shade beneath them: centre
+/// with row and strength, then half the length of the trunk with its girth.
+pub fn contacts(s: Herd, eye: vec3) -> [vec4; 8] {
+    let mut trunks = [vec4(0.0); 8]
+    let mut ranges = [24.0; 4]
+    for i in 0usize..HEADS {
+        let chest = s.rigs[i].bone[CHEST].p
+        let far = (chest - eye).len()
+        if !visible(s, i) || far >= ranges[3] {
+            continue
+        }
+        let mut k = 3usize
+        while k > 0usize && far < ranges[k - 1usize] {
+            ranges[k] = ranges[k - 1usize]
+            trunks[k * 2usize] = trunks[k * 2usize - 2usize]
+            trunks[k * 2usize + 1usize] = trunks[k * 2usize - 1usize]
+            k -= 1usize
+        }
+        ranges[k] = far
+        let half = (chest - s.rigs[i].bone[PELVIS].p) * 0.5
+        let girth = s.plans[s.rigs[i].form.to_usize()].girth * s.rigs[i].scale
+        trunks[k * 2usize] = vec4(chest - half, i.to_f32() + 0.99 * ramp(24.0, 17.0, far))
+        trunks[k * 2usize + 1usize] = vec4(half, girth)
+    }
+    trunks
+}
+
+// Banding of the guard hairs, spacing of the hairs and of the locks they
+// fall into, and the pupil: 1 lies level, 0 is round, -1 is a slit, 2 is all.
+fn breed(form: i32) -> vec4 {
+    match form {
+        WOLF => vec4(0.95, 0.0015, 0.019, 0.0),
+        BOAR => vec4(0.5, 0.0022, 0.015, 0.0),
+        BEAR => vec4(0.4, 0.0018, 0.027, 0.0),
+        FOX => vec4(0.6, 0.0013, 0.016, -1.0),
+        HARE => vec4(0.95, 0.001, 0.009, 0.0),
+        SPIDER => vec4(0.2, 0.0011, 0.004, 2.0),
+        _ => vec4(0.6, 0.0012, 0.0085, 1.0),
+    }
+}
+
+// The coarsest level that strays less than `limit`.
+fn level(figure: Figure, limit: f32) -> usize {
+    let mut k = 3usize
+    while figure.error[k] > limit {
+        k -= 1usize
+    }
+    k
+}
+
+// How far from the chest an animal can still reach into the picture.
+fn span(s: Herd, i: usize) -> f32 {
+    s.rigs[i].scale * (s.plans[s.rigs[i].form.to_usize()].height + 0.8)
+}
+
+fn framed(away: vec3, forward: vec3, size: f32) -> bool {
+    let ahead = dot(away, forward)
+    ahead > -size && (away.len() < size * 2.0 || ahead > away.len() * 0.35 - size)
+}
+
+// Shells for a coat this many pixels deep, and none once it is thinner than
+// two.
+fn layers(depth: f32) -> f32 {
+    min(22.0, 6.0 + 0.8 * depth) * ramp(0.9, 2.6, depth)
+}
+
+// Share of its coat that an animal wears if full ones end at `reach`.
+fn wear(reach: f32, far: f32) -> f32 {
+    let near = min(1.0, reach / max(0.3, far))
+    near * near
+}
+
+/// How far from the eye a herd can wear full coats. A few animals never spend
+/// what a frame has for fur. In a crowd the nearest go first.
+pub fn reach(s: Herd, g: Game, forward: vec3) -> f32 {
+    let mut coats = [vec2(0.0); 24]
+    for i in 0usize..HEADS {
+        let away = apparent(g, s.rigs[i].bone[CHEST].p)
+        let size = span(s, i)
+        if visible(s, i) && framed(away, forward, size) {
+            let far = away.len()
+            let cover = min(1.0, size / max(0.3, far))
+            let depth = s.figures[s.rigs[i].form.to_usize()].coat * s.rigs[i].scale * s.lens / max(0.3, far)
+            coats[i] = vec2(far, layers(depth) * cover * cover)
+        }
+    }
+    let mut near = 0.0
+    let mut end = 90.0
+    for _ in 0usize..12usize {
+        let middle = (near + end) * 0.5
+        let mut spent = 0.0
+        for coat in coats {
+            spent += coat.y * wear(middle, coat.x)
+        }
+        if spent > FUR {
+            end = middle
+        } else {
+            near = middle
+        }
+    }
+    near
+}
+
+/// Fill one row of the bone texture and one entry of the draw list. Returns
+/// the number of entries, which grows by one if the animal can be seen.
+pub fn stage(s: Herd, i: usize, look: Guise, g: Game, forward: vec3, reach: f32, n: usize, mut bones: [f32], mut parts: [f32]) -> usize {
+    if !visible(s, i) {
+        return n
+    }
+    let form = s.rigs[i].form.to_usize()
+    let scale = s.rigs[i].scale
+    let mid = s.rigs[i].bone[CHEST].p
+    let away = apparent(g, mid)
+    let far = away.len()
+    let pixels = s.lens / max(0.3, far)
+    // Distance alone hides nobody, but two pixels are too few to notice.
+    if scale * s.plans[form].height * pixels < 2.0 {
+        return n
+    }
+    let mut passes = SHADE
+    if framed(away, forward, span(s, i)) {
+        passes += SCENE
+        if mid.y < 9.0 {
+            passes += MIRROR
+        }
+    } else if far > 84.0 {
+        // Nearer ones may throw a long shadow into the picture.
+        return n
+    }
+    let figure = s.figures[form]
+    let depth = figure.coat * look.loft * scale * pixels
+    let wear = s.quality * wear(reach, far)
+    let shells = wear * layers(depth)
+    // Single hairs only show close by. Fewer hairs are drawn wider.
+    let share = wear * min(1.0, depth / 16.0) * ramp(2.0, 5.0, depth)
+    let hairs = HAIRS * share
+    let radius = (0.00009 + 0.004 * figure.coat) / sqrt(max(0.05, share))
+    let base = i * ROW
+    write(s.rigs[i], s.plans[form], mut bones[base..base + 480usize])
+    let mut more = [vec4(0.0); 15]
+    more[0] = vec4(look.tint, look.shine)
+    more[1] = vec4(look.wet, look.blood, 0.0, 0.8 * ramp(9.0, 0.0, shells))
+    more[2] = vec4(look.wound, max(0.001, look.spread))
+    more[3] = vec4(s.rigs[i].velocity, look.loft * scale)
+    more[4] = vec4(shells, hairs, far, radius)
+    more[5] = breed(s.rigs[i].form)
+    for k in 0usize..8usize {
+        more[6usize + k] = vec4(s.rigs[i].feet[k], s.plans[form].girth * scale * 0.32)
+    }
+    more[14] = vec4(look.earth, 0.0)
+    for k in 0usize..more.len() {
+        let at = base + 480usize + k * 4usize
+        bones[at] = more[k].x
+        bones[at + 1usize] = more[k].y
+        bones[at + 2usize] = more[k].z
+        bones[at + 3usize] = more[k].w
+    }
+    // Skin may stray by less than a pixel, and shells by a little more as
+    // long as they stay well inside the coat.
+    let skin = level(figure, 0.6 / (pixels * s.quality))
+    let shell = max(skin, level(figure, min(1.6 / pixels, figure.coat * 0.2)))
+    let entry = [i.to_f32(), form.to_f32(), passes.to_f32(), far, skin.to_f32(), shell.to_f32(), shells, hairs]
+    for k in 0usize..PART {
+        parts[n * PART + k] = entry[k]
+    }
+    n + 1usize
+}

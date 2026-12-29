@@ -1,0 +1,200 @@
+//! How a body carries the view. The sandbox decides where the boots are. This
+//! module decides how that feels, from the rise of each stride to the breath
+//! after a sprint, and tells the audio engine what the feet just did.
+
+use crate.mesh.{deciduous}
+
+use crate.sound.{Sound, emit, tread}
+
+use crate.valley.{ramp}
+
+use sandbox.{Game, Tree, EYE, ease, ground, surface, view}
+
+use cues.{LAND, SPLASH, STROKE, GASP, GRASS, LITTER}
+
+pub struct Body {
+    /// Weight of the walking motion, close to 1 at a jog.
+    pub stride: f32,
+    pub swim: f32,
+    /// How far a swimmer had come in a stroke at the last tick.
+    pull: f32,
+    knees: vec2,
+    recoil: vec2,
+    side: f32,
+    turn: f32,
+    lean: vec2,
+    lens: vec2,
+    hurt: f32,
+}
+
+/// Where the head ended up, and how far it tips away from the player's aim.
+@copy
+pub struct Carriage {
+    pub eye: vec3,
+    pub pitch: f32,
+    pub roll: f32,
+    /// Scales the focal length. Speed widens the view a little.
+    pub zoom: f32,
+}
+
+pub fn rest(mut b: Body) {
+    b.stride = 0.0
+    b.swim = 0.0
+    b.pull = 0.0
+    b.knees = vec2(0.0)
+    b.recoil = vec2(0.0)
+    b.turn = 0.0
+    b.lean = vec2(0.0)
+    b.lens = vec2(0.0)
+    b.hurt = 0.0
+}
+
+// Fallen leaves gather below each broad crown, well inside its drip line.
+fn under_leaves(h: [f32], trees: [Tree], offset: vec2, feet: vec3) -> bool {
+    for i in 0usize..trees.len() {
+        let t = trees[i]
+        let reach = 0.21 * t.height
+        if t.cut || abs(t.x - feet.x) > reach || abs(t.z - feet.z) > reach {
+            continue
+        }
+        let p = vec3(t.x, ground(h, t.x, t.z), t.z)
+        if (p.xz - feet.xz).len_sq() < reach * reach && deciduous(p, i.to_u32() * 2311u32, offset) {
+            return true
+        }
+    }
+    false
+}
+
+/// Report the contacts of one simulation tick and let the body absorb them.
+/// The ear is far above the boots, so every step has a side.
+pub fn contact(mut b: Body, mut g: Game, mut s: Sound, h: [f32], trees: [Tree]) {
+    let feet = g.eye - vec3(0.0, EYE, 0.0)
+    if g.gasp > 0.15 {
+        emit(mut s, GASP, -1, g.eye, 0.5 + 0.5 * g.gasp, 1.0, g.gasp)
+    }
+    let right = vec3(g.yaw.cos(), 0.0, g.yaw.sin())
+    let ahead = vec3(right.z, 0.0, -right.x) * 0.5
+    let hands = g.eye + ahead - vec3(0.0, 0.3, 0.0)
+    if g.submerged > 0.5 && g.gait < b.pull && g.stroking.x > 0.5 {
+        emit(mut s, STROKE, -1, hands, 0.8, 1.0, 1.0)
+    }
+    b.pull = g.gait
+    if g.step == 0 && g.landed == 0.0 && g.splash == 0.0 {
+        return
+    }
+    let speed = g.velocity.xz.len()
+    if g.surface == GRASS && g.splash == 0.0 && under_leaves(h, trees, g.offset, feet) {
+        g.surface = LITTER
+    }
+    if g.step != 0 {
+        let gain = if g.sneaking {
+            0.1 + 0.07 * speed
+        } else {
+            0.31 + 0.15 * speed
+        }
+        tread(mut s, feet + right * (0.14 * g.step.to_f32()), g.step, gain, g.surface, -feet.y)
+    }
+    if g.landed > 0.0 {
+        let gain = clamp(g.landed * 0.13, 0.25, 2.2) * if g.sneaking {
+            0.6
+        } else {
+            1.0
+        }
+        emit(mut s, LAND, -1, feet, gain, 1.0, g.surface.to_f32())
+        let bend = clamp((g.landed - 1.5) * 0.0105, 0.0, 0.17)
+        b.knees.y -= bend * 13.0 * 2.7183
+    }
+    if g.splash > 0.0 {
+        let stroke = g.swimming && b.swim > 0.5
+        if stroke {
+            emit(mut s, STROKE, -1, hands, 0.35 + 1.8 * g.splash, 1.0, 0.0)
+        } else {
+            // A step into the shallows is a fraction of a leap off the jetty.
+            let at = vec3(feet.x, max(feet.y, surface(g, h, g.eye)), feet.z)
+            emit(mut s, SPLASH, -1, at + ahead, 1.35 * g.splash, 0.3 + 1.3 * g.splash, 0.0)
+        }
+    }
+}
+
+fn damp(from: f32, to: f32, rate: f32, dt: f32) -> f32 {
+    to + (from - to) * exp(-rate * dt)
+}
+
+/// Settle the body over one frame. `heading` is the yaw it began with, `hurt`
+/// jumps to 1 when something bites and `breath` is the one the ear hears.
+pub fn carry(mut b: Body, g: Game, heading: f32, hurt: f32, breath: f32, dt: f32) -> Carriage {
+    let swung = (g.yaw - heading) * 0.15915494
+    let look = (swung - (swung + 0.5).floor()) * 6.2831853
+    let walking = g.grounded && !g.flying
+    let speed = g.velocity.xz.len()
+    let gait = if walking {
+        min(1.24, speed * 0.216)
+    } else {
+        0.0
+    }
+    b.stride = damp(b.stride, gait, if walking {
+        9.0
+    } else {
+        5.0
+    }, dt)
+    b.swim = damp(b.swim, if g.swimming {
+        1.0
+    } else {
+        0.0
+    }, 5.0, dt)
+    ease(mut b.knees, 0.0, 13.0, dt)
+    if hurt > b.hurt {
+        b.side = if b.side > 0.0 {
+            -1.0
+        } else {
+            1.0
+        }
+        b.recoil.y += 11.0 * 2.7183
+    }
+    b.hurt = hurt
+    ease(mut b.recoil, 0.0, 11.0, dt)
+    // Lean toward the inside of a turn, as a runner or a wing does.
+    let strafe = g.velocity.x * g.yaw.cos() + g.velocity.z * g.yaw.sin()
+    b.turn = damp(b.turn, clamp(look / max(dt, 0.004), -3.0, 3.0), 7.0, dt)
+    let lean = if g.gliding {
+        clamp(0.075 * b.turn, -0.19, 0.19)
+    } else {
+        clamp(0.0011 * min(speed, 9.0) * b.turn + 0.0011 * strafe, -0.017, 0.017)
+    }
+    ease(mut b.lean, lean, if g.gliding {
+        3.4
+    } else {
+        7.5
+    }, dt)
+    let rush = if g.gliding {
+        0.085
+    } else if g.flying {
+        0.05 * ramp(10.0, 21.0, speed)
+    } else if g.swimming {
+        0.0
+    } else {
+        0.062 * ramp(4.9, 7.9, speed)
+    }
+    ease(mut b.lens, rush, 5.2, dt)
+    // The chest is fullest halfway through a breath and rests when empty.
+    let effort = g.exertion
+    // The water carries a swimmer's head, and the sandbox moves that.
+    let full = 6.2831853 * breath
+    let air = -cos(full - 0.42 * sin(full)) * (1.0 - b.swim)
+    let chest = air * (0.0031 + 0.0094 * effort * effort)
+    let twist = sin(g.gait)
+    let bounce = -cos(2.0 * g.gait)
+    let step = 0.0195 * b.stride * (0.65 + 0.42 * b.stride)
+    let lift = step * bounce + chest + b.knees.x - 0.045 * b.recoil.x
+    let sideways = 0.0125 * b.stride * twist
+    Carriage {
+        eye: view(g) + vec3(sideways * g.yaw.cos(), lift, sideways * g.yaw.sin()),
+        pitch: air * (0.0007 + 0.0032 * effort) + 0.0011 * b.stride * bounce + 0.11 * b.knees.x + 0.038 * b.recoil.x + b.swim * (0.004 + 0.012 * g.stroking.x) * sin(g.gait - 0.2),
+        roll: b.lean.x + 0.0031 * b.stride * twist + 0.043 * b.side * b.recoil.x + 0.006 * b.swim * sin(1.07 * g.clock),
+        zoom: 1.0 - b.lens.x,
+    }
+}
+
+pub fn still(g: Game) -> Carriage {
+    Carriage { eye: view(g), pitch: 0.0, roll: 0.0, zoom: 1.0 }
+}

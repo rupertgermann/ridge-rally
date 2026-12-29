@@ -1,0 +1,610 @@
+//! A forged pickaxe. The section drawings are in millimetres in the tool
+//! frame, measured up from the heel of the handle.
+
+const OAK: f32 = 20.0
+
+const IRON: f32 = 21.0
+
+const STEEL: f32 = 22.0
+
+const BRONZE: f32 = 23.0
+
+const HIDE: f32 = 24.0
+
+struct Mesh {
+    count: usize,
+    used: usize,
+}
+
+fn vertex(mut v: [f32], mut m: Mesh, p: vec3, material: f32, tint: f32, uv: vec2) {
+    let i = m.count * 10usize
+    v[i] = p.x * 0.001
+    v[i + 1usize] = p.y * 0.001
+    v[i + 2usize] = p.z * 0.001
+    v[i + 6usize] = material
+    v[i + 7usize] = tint
+    v[i + 8usize] = uv.x
+    v[i + 9usize] = uv.y
+    m.count += 1usize
+}
+
+fn point(v: [f32], k: usize) -> vec3 {
+    let i = k * 10usize
+    vec3(v[i], v[i + 1usize], v[i + 2usize])
+}
+
+fn normal(mut v: [f32], k: usize, n: vec3) {
+    let i = k * 10usize
+    v[i + 3usize] = n.x
+    v[i + 4usize] = n.y
+    v[i + 5usize] = n.z
+}
+
+fn triangle(mut ids: [u32], mut m: Mesh, a: usize, b: usize, c: usize) {
+    ids[m.used] = a.to_u32()
+    ids[m.used + 1usize] = b.to_u32()
+    ids[m.used + 2usize] = c.to_u32()
+    m.used += 3usize
+}
+
+// Split the forged faces at their bevels. Inside each face the normal
+// follows the local curvature and the shallow dimples left by the hammer.
+fn surface(mut v: [f32], mut ids: [u32], mut m: Mesh, start: usize, width: usize) {
+    let rows = (m.count - start) / width
+    for j in 0usize..rows {
+        let row = start + j * width
+        let closed = point(v, row) == point(v, row + width - 1usize)
+        for i in 0usize..width {
+            let k = row + i
+            let mut left = k
+            let mut right = k
+            if i > 0usize {
+                left -= 1usize
+            } else if closed {
+                left += width - 2usize
+            }
+            if i + 1usize < width {
+                right += 1usize
+            } else if closed {
+                right -= width - 2usize
+            }
+            let mut before = k
+            let mut after = k
+            if j > 0usize {
+                before -= width
+            }
+            if j + 1usize < rows {
+                after += width
+            }
+            let along = point(v, after) - point(v, before)
+            let across = point(v, right) - point(v, left)
+            normal(mut v, k, cross(along, across).normalize())
+            if i + 1usize < width && j + 1usize < rows {
+                triangle(mut ids, mut m, k, k + width, k + 1usize)
+                triangle(mut ids, mut m, k + 1usize, k + width, k + width + 1usize)
+            }
+        }
+    }
+}
+
+fn seal(mut v: [f32], mut ids: [u32], mut m: Mesh, row: usize, width: usize, center: vec3, n: vec3, material: f32) {
+    let start = m.count
+    vertex(mut v, mut m, center, material, 0.95, vec2(0.5))
+    normal(mut v, start, n)
+    let p0 = point(v, row) * 1000.0 - center
+    let p1 = point(v, row + 1usize) * 1000.0 - center
+    let forward = dot(cross(p0, p1), n) > 0.0
+    for i in 0usize..width {
+        let p = point(v, row + i) * 1000.0
+        let d = p - center
+        let uv = vec2(d.x + d.y, d.z) * 0.022 + vec2(0.5)
+        vertex(mut v, mut m, p, material, 1.0, uv)
+        normal(mut v, start + i + 1usize, n)
+        if i > 0usize {
+            let k = start + i
+            if forward {
+                triangle(mut ids, mut m, start, k, k + 1usize)
+            } else {
+                triangle(mut ids, mut m, start, k + 1usize, k)
+            }
+        }
+    }
+}
+
+fn circle(i: usize) -> vec2 {
+    let mut p = vec2(1.0, 0.0)
+    for j in 0usize..i % 32usize {
+        p = vec2(p.x * 0.98078528 - p.y * 0.19509032, p.y * 0.98078528 + p.x * 0.19509032)
+    }
+    p
+}
+
+// Each station stores distance along the axis, the two radii and the
+// amount of light reaching the surface there.
+fn turn(mut v: [f32], mut ids: [u32], mut m: Mesh, base: vec3, axis: vec3, stations: [vec4], material: f32) {
+    let start = m.count
+    let right = vec3(1.0, 0.0, 0.0)
+    let side = cross(right, axis)
+    for j in 0usize..stations.len() {
+        let s = stations[j]
+        let center = base + axis * s.x
+        for i in 0usize..33usize {
+            let d = circle(i)
+            let p = center + right * (s.y * d.x) + side * (s.z * d.y)
+            vertex(mut v, mut m, p, material, s.w, vec2(i.to_f32() / 32.0, p.y / 500.0))
+        }
+    }
+    surface(mut v, mut ids, mut m, start, 33usize)
+    let last = m.count - 33usize
+    seal(mut v, mut ids, mut m, start, 33usize, base + axis * stations[0].x, -axis, material)
+    seal(mut v, mut ids, mut m, last, 33usize, base + axis * stations[stations.len() - 1usize].x, axis, material)
+}
+
+fn collar(mut v: [f32], mut ids: [u32], mut m: Mesh, y: f32, half: f32, r: f32, material: f32) {
+    let bevel = min(1.1, half * 0.63)
+    let profile = [vec4(y - half, r - bevel, r - 2.0 - bevel, 0.59), vec4(y - half + bevel, r, r - 2.0, 0.92), vec4(y + half - bevel, r, r - 2.0, 1.06), vec4(y + half, r - bevel, r - 2.0 - bevel, 1.15)]
+    turn(mut v, mut ids, mut m, vec3(0.0), vec3(0.0, 1.0, 0.0), profile, material)
+}
+
+fn pin(mut v: [f32], mut ids: [u32], mut m: Mesh, y: f32, z: f32, r: f32) {
+    let washer = [vec4(-2.0, r * 1.21, r * 1.21, 0.34), vec4(0.9, r * 1.22, r * 1.22, 0.61), vec4(1.5, r * 1.11, r * 1.11, 1.08)]
+    let crown = [vec4(1.1, r, r, 0.54), vec4(1.9, r, r, 0.86), vec4(1.9 + 0.26 * r, 0.77 * r, 0.77 * r, 1.0), vec4(1.9 + 0.34 * r, 0.49 * r, 0.49 * r, 1.09)]
+    for i in 0usize..2usize {
+        let axis = vec3(0.0, 0.0, if i == 0usize {
+            1.0
+        } else {
+            -1.0
+        })
+        let base = vec3(0.0, y, 0.0) + axis * z
+        turn(mut v, mut ids, mut m, base, axis, washer, IRON)
+        turn(mut v, mut ids, mut m, base, axis, crown, BRONZE)
+    }
+}
+
+// A single helical strip with a compressed dark edge below a rolled lip.
+fn bind(mut v: [f32], mut ids: [u32], mut m: Mesh, y: f32, r: f32, pitch: f32, turns: usize) {
+    // The leather folds into a dark continuous sleeve between wraps.
+    let lining = [vec4(y + 3.0, r - 0.48, r - 2.48, 0.42), vec4(y + pitch * (turns.to_f32() + 0.66), r - 0.48, r - 2.48, 0.46)]
+    turn(mut v, mut ids, mut m, vec3(0.0), vec3(0.0, 1.0, 0.0), lining, HIDE)
+    let edge = [vec3(0.0, -1.6, 0.48), vec3(0.032, -0.41, 0.78), vec3(0.098, 0.03, 0.98), vec3(0.66, 0.18, 1.05), vec3(0.89, 0.36, 1.14), vec3(0.961, 0.19, 1.0), vec3(1.013, -0.49, 0.63), vec3(1.031, -1.5, 0.41)]
+    let start = m.count
+    for j in 0usize..turns * 32usize + 1usize {
+        let t = j.to_f32() / 32.0
+        let d = circle(j)
+        let rise = t / turns.to_f32()
+        let slack = 0.7 * abs(rise * 2.0 - 1.0) + 0.18 * d.x * d.y
+        for i in 0usize..edge.len() {
+            let e = edge[edge.len() - 1usize - i]
+            let radius = r + e.y + slack
+            let p = vec3(radius * d.x, y + pitch * (t + e.x), (radius - 2.0) * d.y)
+            vertex(mut v, mut m, p, HIDE, e.z, vec2(t, p.y / 500.0))
+        }
+    }
+    surface(mut v, mut ids, mut m, start, edge.len())
+}
+
+fn handle(mut v: [f32], mut ids: [u32], mut m: Mesh) {
+    let up = vec3(0.0, 1.0, 0.0)
+    let oak = [vec4(3.0, 17.3, 15.3, 0.53), vec4(22.0, 16.4, 14.4, 0.7), vec4(114.0, 15.9, 13.9, 0.83), vec4(159.0, 16.6, 14.6, 0.63), vec4(170.0, 16.5, 14.5, 0.62), vec4(174.0, 16.1, 14.1, 0.98), vec4(187.0, 15.4, 13.6, 1.0), vec4(219.0, 14.3, 12.6, 1.05), vec4(256.0, 14.2, 12.3, 1.0), vec4(291.0, 15.0, 12.8, 0.98), vec4(323.0, 16.6, 14.1, 1.05), vec4(338.0, 17.6, 15.4, 0.65), vec4(345.0, 18.1, 16.1, 0.62), vec4(389.0, 18.6, 16.6, 0.63), vec4(430.0, 20.5, 17.0, 0.6), vec4(498.0, 20.5, 17.1, 0.68), vec4(504.1, 20.0, 16.5, 0.93), vec4(505.4, 18.8, 15.4, 1.04)]
+    turn(mut v, mut ids, mut m, vec3(0.0), up, oak, OAK)
+    bind(mut v, mut ids, mut m, 3.0, 17.6, 13.78, 11usize)
+    collar(mut v, mut ids, mut m, 6.8, 6.8, 20.0, IRON)
+    collar(mut v, mut ids, mut m, 10.0, 1.64, 20.5, BRONZE)
+    collar(mut v, mut ids, mut m, 165.0, 5.1, 19.0, HIDE)
+    collar(mut v, mut ids, mut m, 169.8, 1.5, 18.8, BRONZE)
+    pin(mut v, mut ids, mut m, 164.0, 16.8, 2.4)
+    bind(mut v, mut ids, mut m, 332.0, 19.4, 10.5, 6usize)
+    collar(mut v, mut ids, mut m, 337.8, 5.8, 20.8, HIDE)
+    collar(mut v, mut ids, mut m, 336.3, 1.3, 21.0, BRONZE)
+    collar(mut v, mut ids, mut m, 400.0, 5.6, 21.3, BRONZE)
+    let socket = [vec4(402.0, 21.7, 19.7, 0.59), vec4(404.6, 22.9, 20.9, 1.12), vec4(407.1, 23.0, 21.0, 1.0), vec4(408.4, 22.2, 20.2, 0.51), vec4(410.0, 22.1, 20.1, 0.81), vec4(421.0, 23.0, 21.0, 0.96), vec4(431.0, 25.2, 22.4, 0.99), vec4(436.0, 27.6, 23.3, 0.74), vec4(444.0, 30.6, 25.2, 0.43)]
+    turn(mut v, mut ids, mut m, vec3(0.0), up, socket, IRON)
+    pin(mut v, mut ids, mut m, 422.0, 21.3, 4.2)
+    collar(mut v, mut ids, mut m, 438.0, 1.7, 29.0, BRONZE)
+}
+
+// Interpolate the crown and both half-widths together so the eight faces
+// share one continuous, curved silhouette.
+fn section(spine: [vec4], i: usize, t: f32) -> vec4 {
+    let a = spine[i]
+    let b = spine[i + 1usize]
+    let before = if i == 0usize {
+        a + a - b
+    } else {
+        spine[i - 1usize]
+    }
+    let after = if i + 2usize == spine.len() {
+        b + b - a
+    } else {
+        spine[i + 2usize]
+    }
+    let s = 1.0 - t
+    a * (s * s * (1.0 + 2.0 * t)) + b * (t * t * (3.0 - 2.0 * t)) + ((b - before) * s - (after - a) * t) * (0.5 * t * s)
+}
+
+fn peen(i: usize) -> f32 {
+    let x = i.to_u32().wrapping_mul(0x91635c83u32)
+    let h = (x ^ x >> 16u32).wrapping_mul(0x85ebca6bu32)
+    (h >> 8u32).to_f32() / 8388608.0 - 1.0
+}
+
+fn blade(mut v: [f32], mut ids: [u32], mut m: Mesh, spine: [vec4], first: usize, last: usize, material: f32) {
+    let corners = [vec2(0.71, 1.0), vec2(1.0, 0.65), vec2(1.0, -0.65), vec2(0.71, -1.0), vec2(-0.71, -1.0), vec2(-1.0, -0.65), vec2(-1.0, 0.65), vec2(-0.71, 1.0), vec2(0.71, 1.0)]
+    let steps = (last - first) * 4usize
+    for side in 0usize..8usize {
+        let start = m.count
+        let cheek = side == 3usize || side == 7usize
+        let bevel = side % 2usize == 0usize
+        let width = if cheek {
+            17usize
+        } else if bevel {
+            4usize
+        } else {
+            7usize
+        }
+        for j in 0usize..steps + 1usize {
+            let k = min(j / 4usize, last - first - 1usize)
+            let s = section(spine, first + k, (j - k * 4usize).to_f32() * 0.25)
+            let exposure = clamp((abs(s.x) - 28.0) / 31.0, 0.0, 1.0)
+            let chisel = clamp((s.x - 112.0) / 69.0, 0.0, 1.0)
+            let key = (first * 4usize + j) * 183usize + side * 19usize
+            for i in 0usize..width {
+                let t = i.to_f32() / (width - 1usize).to_f32()
+                let d = corners[side] * (1.0 - t) + corners[side + 1usize] * t
+                let fade = 4.0 * t * (1.0 - t)
+                let strike = peen(key + i)
+                let mut z = d.y * s.w
+                let mut y = s.y + d.x * s.z
+                let mut tint = 0.88 + 0.13 * exposure + 0.052 * strike
+                let mut relief = 0.0
+                if cheek {
+                    // A shallow fuller dies out at the reinforced eye and
+                    // before each ground edge.
+                    let end = if s.x < 0.0 {
+                        189.0
+                    } else {
+                        148.0
+                    }
+                    let along = exposure * clamp((end - abs(s.x)) / 28.0, 0.0, 1.0)
+                    let flute = along * clamp((0.46 - abs(d.x)) / 0.23, 0.0, 1.0)
+                    relief = 0.26 * fade - 1.16 * flute
+                    tint -= 0.14 * flute
+                } else if bevel {
+                    relief = 0.24 * fade
+                    tint += 0.14
+                } else {
+                    relief = 0.37 * fade
+                }
+                let tooth = clamp((s.w - 0.7) / 6.0, 0.0, 1.0)
+                let warp = (relief + strike * 0.17 * fade) * tooth
+                z += warp * d.y
+                y += warp * d.x
+                let x = s.x + chisel * chisel * d.x * 6.3
+                let uv = vec2((s.x + 236.0) / 417.0, 0.5 + d.x * 0.5)
+                vertex(mut v, mut m, vec3(x, y, z), material, tint, uv)
+            }
+        }
+        surface(mut v, mut ids, mut m, start, width)
+        if first == 0usize {
+            let a = spine[0]
+            seal(mut v, mut ids, mut m, start, width, vec3(a.x, a.y, 0.0), vec3(-1.0, 0.0, 0.0), material)
+        }
+        if last + 1usize == spine.len() {
+            let b = spine[last]
+            let n = vec3(1.0, -6.3 / b.z, 0.0).normalize()
+            seal(mut v, mut ids, mut m, start + steps * width, width, vec3(b.x, b.y, 0.0), n, material)
+        }
+    }
+}
+
+fn head(mut v: [f32], mut ids: [u32], mut m: Mesh) {
+    // x, elevation, half-height, half-depth. The point and cutting bevel
+    // have separate vertices where bare steel meets the forged skin.
+    let spine = [vec4(-236.0, 386.0, 0.92, 0.56), vec4(-232.0, 389.7, 2.52, 1.73), vec4(-221.0, 399.0, 5.3, 3.3), vec4(-207.0, 409.6, 7.6, 5.57), vec4(-188.0, 422.6, 10.2, 7.63), vec4(-163.0, 437.0, 12.4, 9.3), vec4(-137.0, 449.2, 13.9, 10.6), vec4(-110.0, 459.0, 14.7, 11.9), vec4(-83.0, 466.3, 15.8, 13.6), vec4(-63.0, 470.3, 17.8, 15.2), vec4(-47.0, 471.1, 20.2, 17.9), vec4(-37.0, 470.5, 23.5, 21.1), vec4(-29.0, 470.0, 27.5, 25.6), vec4(-21.0, 470.0, 30.3, 28.1), vec4(-11.0, 470.0, 31.2, 29.1), vec4(0.0, 470.0, 31.4, 29.3), vec4(11.0, 470.0, 31.1, 29.1), vec4(22.0, 470.0, 30.0, 27.8), vec4(30.0, 470.0, 27.0, 25.1), vec4(39.0, 470.3, 22.5, 20.4), vec4(49.0, 471.0, 19.5, 17.6), vec4(64.0, 470.8, 17.9, 15.3), vec4(84.0, 467.7, 16.0, 13.4), vec4(106.0, 462.7, 15.5, 12.0), vec4(126.0, 455.9, 16.8, 11.0), vec4(143.0, 448.7, 19.0, 10.4), vec4(158.0, 441.2, 22.2, 9.5), vec4(163.0, 438.3, 23.3, 8.9), vec4(174.0, 431.5, 25.1, 4.3), vec4(181.0, 426.9, 26.2, 0.6)]
+    blade(mut v, mut ids, mut m, spine, 0usize, 3usize, STEEL)
+    blade(mut v, mut ids, mut m, spine, 3usize, 27usize, IRON)
+    blade(mut v, mut ids, mut m, spine, 27usize, 29usize, STEEL)
+    pin(mut v, mut ids, mut m, 470.0, 29.2, 7.1)
+    collar(mut v, mut ids, mut m, 501.5, 1.6, 22.6, IRON)
+    let wedge = [vec4(502.0, 16.0, 1.8, 0.4), vec4(506.2, 15.9, 2.3, 0.84), vec4(507.0, 15.3, 1.8, 1.16)]
+    turn(mut v, mut ids, mut m, vec3(0.0), vec3(0.0, 1.0, 0.0), wedge, STEEL)
+}
+
+const BUCKSKIN: f32 = 33.0
+
+const STITCH: f32 = 34.0
+
+const CANVAS: f32 = 35.0
+
+const CUFF: f32 = 36.0
+
+// The local thumb side faces the viewer. Positive depth runs from the
+// knuckles back towards the wrist of the right hand.
+fn hand(p: vec3) -> vec3 {
+    vec3(0.447214 * p.x + 0.894427 * p.z, p.y, 0.447214 * p.z - 0.894427 * p.x)
+}
+
+fn facing(v: [f32], k: usize) -> vec3 {
+    let i = k * 10usize
+    vec3(v[i + 3usize], v[i + 4usize], v[i + 5usize])
+}
+
+// Raised waxed thread runs on the outside of the rolled finger panels.
+// Follow the surface normals so stitches wrap around the bent joints.
+fn stitch(mut v: [f32], mut ids: [u32], mut m: Mesh, from: usize, to: usize) {
+    let a = point(v, from) * 1000.0
+    let b = point(v, to) * 1000.0
+    let na = facing(v, from)
+    let nb = facing(v, to)
+    let across = cross(na + nb, b - a).normalize()
+    let start = m.count
+    for i in 0usize..3usize {
+        let t = 0.11 + 0.39 * i.to_f32()
+        let n = (na * (1.0 - t) + nb * t).normalize()
+        let p = a + (b - a) * t + n * if i == 1usize {
+            0.84
+        } else {
+            0.27
+        }
+        let edge = across * if i == 1usize {
+            0.68
+        } else {
+            0.41
+        }
+        vertex(mut v, mut m, p - edge, STITCH, 0.89, vec2(t, 0.0))
+        vertex(mut v, mut m, p + edge, STITCH, 1.07, vec2(t, 1.0))
+    }
+    surface(mut v, mut ids, mut m, start, 2usize)
+}
+
+// Centre lines pass through the metacarpal, the two folds of the finger
+// and the compressed pad at the end. The thumb crosses the four pads.
+fn digit(mut v: [f32], mut ids: [u32], mut m: Mesh, path: [vec4], outside: f32) {
+    let start = m.count
+    let last = (path.len() - 1usize) * 2usize
+    let up = vec3(0.0, 1.0, 0.0)
+    for i in 0usize..last + 1usize {
+        let k = min(i / 2usize, path.len() - 2usize)
+        let t = (i - k * 2usize).to_f32() * 0.5
+        let s = section(path, k, t)
+        let axis = (section(path, k, t + 0.04).xyz - section(path, k, t - 0.04).xyz).normalize()
+        let radial = cross(up, axis).normalize()
+        let high = cross(axis, radial)
+        let along = i.to_f32() / last.to_f32()
+        for j in 0usize..17usize {
+            let d = circle(j * 2usize)
+            let square = d.x * d.y
+            let outer = outside * d.y
+            let joint = i.to_f32() + d.x * 1.24
+            let crease = max(0.0, 1.0 - abs(joint - 13.4)) + max(0.0, 1.0 - abs(joint - 20.9))
+            let fold = crease * max(0.0, outer)
+            let width = s.w * (1.0 + square * square * 0.36) - 0.92 * fold
+            let seam = if outer > 0.90 && outer < 0.96 {
+                0.55
+            } else {
+                0.0
+            }
+            let normal = high * (d.x * 0.97) + radial * d.y
+            let p = s.xyz + normal * (width + seam)
+            let contact = d.x * d.x
+            let shadow = 0.86 - 0.41 * contact * contact + 0.17 * outer
+            let wear = 1.0 + peen(i * 29usize + j % 16usize) * 0.064
+            let panel = if outer > 0.89 && i > 13usize {
+                0.79
+            } else {
+                1.0
+            }
+            vertex(mut v, mut m, hand(p), BUCKSKIN, shadow * wear * panel * (1.0 - 0.42 * fold), vec2(j.to_f32() / 16.0, along))
+        }
+    }
+    surface(mut v, mut ids, mut m, start, 17usize)
+    let end = path.len() - 1usize
+    let cap = path[end].xyz
+    seal(mut v, mut ids, mut m, start + last * 17usize, 17usize, hand(cap), hand(cap - path[end - 1usize].xyz).normalize(), BUCKSKIN)
+    let edge = if outside > 0.0 {
+        3usize
+    } else {
+        11usize
+    }
+    for i in 4usize..last - 3usize {
+        let a = start + i * 17usize + edge
+        stitch(mut v, mut ids, mut m, a, a + 17usize)
+    }
+    for i in 0usize..2usize {
+        let a = start + 14usize * 17usize + edge + i
+        stitch(mut v, mut ids, mut m, a, a + 1usize)
+    }
+}
+
+fn finger(mut v: [f32], mut ids: [u32], mut m: Mesh, y: f32, scale: f32, rake: f32, reach: f32) {
+    let path = [vec4(28.0, y - 2.5, -5.0, 12.7 * scale), vec4(25.0, y, -16.5, 13.3 * scale), vec4(19.0, y + 0.7, -24.0, 13.5 * scale), vec4(11.0, y + 0.6, -28.0, 12.4 * scale), vec4(0.0, y, -28.4, 11.5 * scale), vec4(-9.0, y + rake * 0.23, -27.0, 12.0 * scale), vec4(-14.0, y + rake * 0.4, -25.0, 11.57 * scale), vec4(-20.0, y + rake * 0.5, -21.4, 12.5 * scale), vec4(-26.4, y + rake * 0.63, -14.7, 12.7 * scale), vec4(-29.0, y + rake * 0.8, -6.8, 11.8 * scale), vec4(-29.2, y + rake, 0.8, 11.1 * scale), vec4(-27.9, y + rake, 9.3, 10.9 * scale), vec4(-24.4, y + rake, 16.6, 11.9 * scale), vec4(-18.2, y + rake, 22.3, 11.3 * scale), vec4(-12.3 + reach * 0.49, y + rake, 25.7, 10.7 * scale), vec4(-6.3 + reach, y + rake, 27.5, 9.3 * scale), vec4(-2.2 + reach, y + rake, 28.3, 6.4 * scale), vec4(reach, y + rake, 28.5, 2.2 * scale)]
+    digit(mut v, mut ids, mut m, path, -1.0)
+}
+
+// `flat` opens the hand from around a handle, at 0, to a paddle, at 1.
+fn palm(mut v: [f32], mut ids: [u32], mut m: Mesh, flat: f32) {
+    // Depth, transverse offset, palm thickness and span across the knuckles.
+    let contour = [vec4(-30.0, 19.0, 4.8, 30.0), vec4(-25.0, 22.0, 11.9, 41.0), vec4(-18.0, 26.0, 15.8, 46.3), vec4(-8.0, 31.0, 16.3, 48.3), vec4(5.0, 32.7, 17.4, 49.0), vec4(17.0, 30.0, 20.4, 48.8), vec4(26.0, 25.2, 21.8, 48.1), vec4(35.0, 19.0, 26.7, 46.9), vec4(47.0, 14.1, 30.7, 44.0), vec4(57.0, 11.0, 32.1, 41.6), vec4(64.0, 8.8, 31.8, 40.4), vec4(75.0, 7.0, 30.1, 38.4), vec4(88.0, 4.7, 26.0, 31.1)]
+    let start = m.count
+    for i in 0usize..contour.len() {
+        let s = contour[i]
+        let y = 102.0 - max(0.0, s.x - 8.0) * (0.35 - 0.27 * flat)
+        let x = s.y + (19.0 - s.y) * 0.62 * flat
+        for j in 0usize..33usize {
+            let d = circle(j)
+            let full = 1.0 + 0.33 * d.x * d.x * d.y * d.y
+            let wrinkle = peen(i * 37usize + j % 32usize) * 0.65
+            let center = vec3(x, y, s.x)
+            let offset = vec3(d.x * (s.z + wrinkle), -d.y * s.w, 0.0)
+            let shade = 0.87 + 0.17 * d.x - 0.07 * d.y + 0.1 * wrinkle
+            vertex(mut v, mut m, hand(center + offset * full), BUCKSKIN, shade, vec2(j.to_f32() / 32.0, s.x / 120.0))
+        }
+    }
+    surface(mut v, mut ids, mut m, start, 33usize)
+    for i in 1usize..contour.len() - 1usize {
+        let a = start + i * 33usize + 29usize
+        stitch(mut v, mut ids, mut m, a, a + 33usize)
+    }
+}
+
+fn sleeve(mut v: [f32], mut ids: [u32], mut m: Mesh, wrist: vec3, axis: vec3, profile: [vec4], material: f32) {
+    let across = cross(vec3(0.0, 1.0, 0.0), axis).normalize()
+    let down = cross(across, axis)
+    let start = m.count
+    for j in 0usize..profile.len() {
+        let s = profile[j]
+        for i in 0usize..33usize {
+            let a = circle(i)
+            let mut fold = 0.0
+            let mut bias = 0.0
+            if material == CANVAS {
+                let b = circle(i * 5usize + j)
+                fold = b.x * 2.3 + 1.27 * peen(i % 32usize * 7usize + j)
+                bias = (3.1 * a.x - 5.0 * a.y + b.y) * min(1.0, (s.x - 39.0) / 33.0)
+            } else if material == CUFF {
+                fold = (i % 2usize).to_f32() * 1.44
+            }
+            let center = wrist + axis * (s.x + bias)
+            let p = center + across * (a.x * (s.y + fold)) + down * (a.y * (s.z + fold))
+            let uv = vec2(i.to_f32() / 32.0, s.x / 125.0)
+            vertex(mut v, mut m, p, material, s.w + fold * 0.035, uv)
+        }
+    }
+    surface(mut v, mut ids, mut m, start, 33usize)
+    if material == BUCKSKIN {
+        for i in 0usize..32usize {
+            let a = start + 66usize + i
+            stitch(mut v, mut ids, mut m, a, a + 1usize)
+        }
+    }
+}
+
+fn grip(mut v: [f32], mut ids: [u32], mut m: Mesh) {
+    palm(mut v, mut ids, mut m, 0.0)
+    finger(mut v, mut ids, mut m, 136.0, 1.02, -5.7, 0.0)
+    finger(mut v, mut ids, mut m, 111.8, 1.06, -3.4, 1.8)
+    finger(mut v, mut ids, mut m, 88.0, 1.0, -1.4, 0.0)
+    finger(mut v, mut ids, mut m, 66.1, 0.88, 0.3, -3.4)
+    let thumb = [vec4(20.0, 100.0, 51.0, 17.0), vec4(16.0, 110.0, 49.0, 20.0), vec4(11.0, 120.0, 45.0, 21.0), vec4(5.0, 130.0, 42.0, 19.3), vec4(-2.0, 136.0, 40.4, 16.4), vec4(-10.0, 137.0, 39.0, 14.8), vec4(-17.0, 135.0, 36.9, 14.5), vec4(-23.5, 131.0, 33.6, 14.0), vec4(-29.0, 125.0, 29.3, 15.2), vec4(-34.0, 118.5, 24.3, 14.1), vec4(-37.0, 112.0, 18.4, 13.8), vec4(-38.2, 108.4, 13.8, 12.2), vec4(-38.6, 106.0, 9.5, 8.8), vec4(-38.6, 104.8, 6.8, 3.4)]
+    digit(mut v, mut ids, mut m, thumb, 1.0)
+    forearm(mut v, mut ids, mut m, vec3(71.0, 77.0, 27.0), vec3(0.847, -0.45, 0.29).normalize())
+}
+
+// Hem of the glove, knitted cuff and coat, from the wrist to the shoulder.
+fn forearm(mut v: [f32], mut ids: [u32], mut m: Mesh, wrist: vec3, axis: vec3) {
+    let hem = [vec4(-18.0, 28.0, 34.0, 0.71), vec4(-10.0, 35.0, 42.5, 0.74), vec4(-3.0, 37.1, 44.0, 0.95), vec4(1.5, 37.3, 44.3, 1.08), vec4(4.0, 36.7, 43.9, 0.89), vec4(5.1, 33.1, 40.0, 0.48)]
+    sleeve(mut v, mut ids, mut m, wrist, axis, hem, BUCKSKIN)
+    let cuff = [vec4(-4.0, 33.8, 37.2, 0.48), vec4(8.0, 34.7, 40.7, 0.72), vec4(14.0, 34.1, 40.3, 0.94), vec4(32.0, 33.1, 39.2, 0.93), vec4(40.0, 34.8, 40.6, 0.68), vec4(54.0, 36.5, 41.6, 0.41)]
+    sleeve(mut v, mut ids, mut m, wrist, axis, cuff, CUFF)
+    let coat = [vec4(40.0, 32.6, 38.9, 0.47), vec4(43.0, 40.1, 46.2, 0.79), vec4(50.0, 45.0, 50.2, 1.04), vec4(58.0, 45.4, 50.0, 0.91), vec4(64.0, 41.0, 46.7, 0.59), vec4(73.0, 49.0, 53.0, 0.84), vec4(82.0, 54.0, 56.0, 1.03), vec4(95.0, 52.0, 54.5, 0.92), vec4(105.0, 46.5, 51.5, 0.57), vec4(113.0, 52.0, 54.7, 0.94), vec4(130.0, 56.2, 57.0, 1.0), vec4(151.0, 53.2, 56.9, 0.88), vec4(164.0, 50.2, 54.3, 0.78), vec4(177.0, 58.3, 62.8, 1.01), vec4(211.0, 59.8, 63.0, 0.99), vec4(240.0, 60.4, 63.8, 0.86), vec4(258.0, 62.6, 66.0, 1.02), vec4(271.0, 60.2, 63.6, 0.8), vec4(284.0, 63.4, 66.4, 1.0), vec4(300.0, 61.6, 65.2, 0.82), vec4(320.0, 65.0, 67.6, 0.97), vec4(356.0, 66.1, 68.5, 0.88), vec4(470.0, 68.4, 70.9, 0.89), vec4(740.0, 72.0, 74.7, 0.89)]
+    sleeve(mut v, mut ids, mut m, wrist, axis, coat, CANVAS)
+}
+
+// A finger held out straight but not stiff. `length` runs from the knuckle to
+// the tip, and `spread` leans it away from its neighbours.
+fn straight(mut v: [f32], mut ids: [u32], mut m: Mesh, y: f32, scale: f32, length: f32, spread: f32) {
+    // Glove radius and the part of the length up to each station.
+    let widths = [12.7, 13.3, 13.5, 12.8, 12.2, 12.0, 11.7, 12.0, 12.1, 11.6, 11.1, 10.9, 11.2, 10.9, 10.3, 9.1, 6.4, 2.2]
+    let steps = [0.0, 11.0, 10.0, 9.0, 9.0, 8.0, 6.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 6.0, 6.0, 4.6, 3.2, 1.8]
+    let mut path = [vec4(0.0); 18]
+    let mut p = vec3(20.5, y - 0.2 * spread, 4.0)
+    let mut bend = 0.03
+    for i in 0usize..18usize {
+        p += vec3(-sin(bend), spread * 0.011, -bend.cos()) * (steps[i] * length / 116.6)
+        path[i] = vec4(p, widths[i] * scale)
+        // Most of the curl sits at the two folds.
+        bend += if i == 6usize || i == 10usize {
+            0.15
+        } else {
+            0.013
+        }
+    }
+    digit(mut v, mut ids, mut m, path, -1.0)
+}
+
+// Two open hands for the water. Each lies along +Z from its wrist, with the
+// back up and the sleeve behind it, and `u` tells the shader which it is.
+fn paddles(mut v: [f32], mut ids: [u32], mut m: Mesh) {
+    let start = m.count
+    let first = m.used
+    palm(mut v, mut ids, mut m, 1.0)
+    straight(mut v, mut ids, mut m, 136.5, 1.02, 108.0, 3.0)
+    straight(mut v, mut ids, mut m, 112.6, 1.05, 117.0, 0.8)
+    straight(mut v, mut ids, mut m, 89.0, 1.0, 109.0, -1.4)
+    straight(mut v, mut ids, mut m, 67.0, 0.89, 89.0, -4.6)
+    let thumb = [vec4(18.0, 104.0, 60.0, 17.0), vec4(16.0, 112.0, 54.0, 20.0), vec4(14.0, 121.0, 47.0, 20.6), vec4(12.0, 130.0, 39.0, 19.0), vec4(10.0, 138.0, 30.0, 16.4), vec4(8.5, 144.5, 21.0, 14.8), vec4(7.0, 149.5, 12.0, 14.3), vec4(5.5, 153.0, 3.0, 14.0), vec4(4.0, 155.4, -6.0, 14.6), vec4(2.5, 157.0, -15.0, 13.9), vec4(1.2, 158.0, -23.0, 13.2), vec4(0.2, 158.5, -29.0, 11.6), vec4(-0.4, 158.7, -33.5, 8.4), vec4(-0.8, 158.8, -36.4, 3.2)]
+    digit(mut v, mut ids, mut m, thumb, 1.0)
+    let wrist = vec3(13.0, 95.6, 88.0)
+    forearm(mut v, mut ids, mut m, hand(wrist), hand(vec3(-0.03, -0.05, 1.0)).normalize())
+    let count = m.count - start
+    let used = m.used - first
+    for k in start..start + count {
+        let p = unroll(point(v, k) - hand(wrist) * 0.001)
+        let n = unroll(facing(v, k))
+        let i = k * 10usize
+        let j = i + count * 10usize
+        for c in 6usize..10usize {
+            v[j + c] = v[i + c]
+        }
+        v[i + 8usize] += 64.0
+        v[j + 8usize] += 128.0
+        place(mut v, k, p, n)
+        place(mut v, k + count, vec3(-p.x, p.y, p.z), vec3(-n.x, n.y, n.z))
+    }
+    m.count += count
+    for k in 0usize..used / 3usize {
+        let i = first + k * 3usize
+        let shift = count.to_u32()
+        ids[i + used] = ids[i] + shift
+        ids[i + used + 1usize] = ids[i + 2usize] + shift
+        ids[i + used + 2usize] = ids[i + 1usize] + shift
+    }
+    m.used += used
+}
+
+// Undo the turn that `hand` gives a grip: across the knuckles, off the back of
+// the hand and along the fingers.
+fn unroll(p: vec3) -> vec3 {
+    vec3(p.y, 0.447214 * p.x - 0.894427 * p.z, -0.894427 * p.x - 0.447214 * p.z)
+}
+
+fn place(mut v: [f32], k: usize, p: vec3, n: vec3) {
+    let i = k * 10usize
+    v[i] = p.x
+    v[i + 1usize] = p.y
+    v[i + 2usize] = p.z
+    normal(mut v, k, n)
+}
+
+fn javelin(mut v: [f32], mut ids: [u32], mut m: Mesh) {
+    let up = vec3(0.0, 1.0, 0.0)
+    let haft = [vec4(-523.0, 12.0, 10.0, 0.66), vec4(88.0, 16.0, 14.0, 0.9), vec4(480.0, 13.0, 11.0, 1.0), vec4(671.0, 13.5, 11.5, 0.87)]
+    turn(mut v, mut ids, mut m, vec3(0.0), up, haft, OAK)
+    bind(mut v, mut ids, mut m, 5.0, 17.6, 13.68, 12usize)
+    bind(mut v, mut ids, mut m, 560.0, 14.3, 11.4, 7usize)
+    collar(mut v, mut ids, mut m, 564.0, 5.2, 15.2, HIDE)
+    collar(mut v, mut ids, mut m, 644.0, 5.2, 16.2, BRONZE)
+    let point = [vec4(645.0, 16.0, 13.0, 0.58), vec4(661.0, 16.0, 12.0, 0.93), vec4(676.0, 43.0, 10.0, 0.76), vec4(688.0, 42.0, 12.0, 0.98), vec4(731.0, 34.0, 8.0, 0.92), vec4(812.0, 4.0, 3.0, 1.12), vec4(819.0, 0.4, 0.4, 1.12)]
+    turn(mut v, mut ids, mut m, vec3(0.0), up, point, STEEL)
+    pin(mut v, mut ids, mut m, 654.0, 12.1, 3.3)
+}
+
+pub fn model(mut vertices: [f32], mut indices: [u32], tempered: bool, tool: i32) -> i32 {
+    let mut m = Mesh { count: 0usize, used: 0usize }
+    if tool == 1 {
+        javelin(mut vertices, mut indices, mut m)
+    } else if tool == 0 {
+        handle(mut vertices, mut indices, mut m)
+        head(mut vertices, mut indices, mut m)
+    }
+    if tempered && tool == 0 {
+        // Three bronze rings distinguish the reinforced socket in first person.
+        collar(mut vertices, mut indices, mut m, 412.0, 3.2, 23.5, BRONZE)
+        collar(mut vertices, mut indices, mut m, 430.1, 2.2, 26.2, BRONZE)
+        collar(mut vertices, mut indices, mut m, 433.4, 1.7, 27.2, BRONZE)
+    }
+    grip(mut vertices, mut indices, mut m)
+    paddles(mut vertices, mut indices, mut m)
+    vertices[vertices.len() - 1usize] = m.count.to_f32()
+    m.used.to_i32()
+}

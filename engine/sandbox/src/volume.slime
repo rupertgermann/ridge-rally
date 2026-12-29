@@ -1,0 +1,250 @@
+//! Carved vertical intervals indexed by terrain sample. Multiple disjoint
+//! spans let an excavation pass above or below an existing gallery.
+
+pub struct Volume {
+    pub bins: [usize; 16384],
+    pub spans: [Span; 49152],
+    pub used: usize,
+    pub free: usize,
+}
+
+pub fn empty() -> Volume {
+    Volume { spans: [empty_span(); 49152], bins: [0usize; 16384], used: 0usize, free: 0usize }
+}
+
+fn vertex(x: i32, z: i32) -> usize {
+    ((z + 192) * 385 + x + 192).to_usize()
+}
+
+pub fn ground(h: [f32], x: f32, z: f32) -> f32 {
+    let u = clamp(x, -192.0, 192.0)
+    let v = clamp(z, -192.0, 192.0)
+    let ix = min(191.0, u.floor())
+    let iz = min(191.0, v.floor())
+    let i = vertex(ix.trunc_i32(), iz.trunc_i32())
+    let a = u - ix
+    let b = v - iz
+    if a + b <= 1.0 {
+        return h[i] * (1.0 - a - b) + h[i + 1usize] * a + h[i + 385usize] * b
+    }
+    h[i + 386usize] * (a + b - 1.0) + h[i + 1usize] * (1.0 - b) + h[i + 385usize] * (1.0 - a)
+}
+
+pub const GRID: usize = 148225usize
+
+@copy
+pub struct Span {
+    pub site: usize,
+    pub bottom: f32,
+    pub top: f32,
+    pub next: usize,
+}
+
+fn empty_span() -> Span {
+    Span { site: 0usize, bottom: 0.0, top: 0.0, next: 0usize }
+}
+
+pub fn clear(mut g: Volume) {
+    g.used = 0usize
+    g.free = 0usize
+    for i in 0usize..g.bins.len() {
+        g.bins[i] = 0usize
+    }
+}
+
+pub fn insert(mut g: Volume, site: usize, low: f32, high: f32) {
+    let bin = site % g.bins.len()
+    let mut span = Span { site, bottom: low, top: high, next: 0usize }
+    let mut cursor = g.bins[bin]
+    let mut prev = 0usize
+    while cursor != 0usize {
+        let old = g.spans[cursor]
+        if old.site == site && old.top + 0.12 >= span.bottom && old.bottom - 0.12 <= span.top {
+            span.top = max(span.top, old.top)
+            span.bottom = min(span.bottom, old.bottom)
+            if prev == 0usize {
+                g.bins[bin] = old.next
+            } else {
+                g.spans[prev].next = old.next
+            }
+            g.spans[cursor].next = g.free
+            g.free = cursor
+            g.used -= 1usize
+        } else {
+            prev = cursor
+        }
+        cursor = old.next
+    }
+    let mut slot = g.free
+    g.used += 1usize
+    if slot == 0usize {
+        slot = g.used
+    } else {
+        g.free = g.spans[slot].next
+    }
+    span.next = g.bins[bin]
+    g.spans[slot] = span
+    g.bins[bin] = slot
+}
+
+// The generated passages are cached after the surface array and rebuilt
+// from the region seed. Only the player's edits belong in a save.
+pub fn natural(h: [f32], i: usize) -> vec2 {
+    if h.len() < GRID * 3usize {
+        return vec2(400.0, -400.0)
+    }
+    vec2(h[i + GRID], h[i + GRID * 2usize])
+}
+
+pub fn extent(g: Volume, h: [f32], i: usize) -> vec2 {
+    let mut span = natural(h, i)
+    let mut slot = g.bins[i % g.bins.len()]
+    while slot != 0usize {
+        let cut = g.spans[slot]
+        if cut.site == i {
+            span = vec2(min(span.x, cut.bottom), max(span.y, cut.top))
+        }
+        slot = cut.next
+    }
+    span
+}
+
+// Positive values are air. Clamp distance inside rock so that even a
+// single column carved far below the surface has a traversable width.
+pub fn sample(g: Volume, h: [f32], i: usize, y: f32) -> f32 {
+    let gap = natural(h, i)
+    let mut distance = min(y - gap.x, gap.y - y)
+    let mut slot = g.bins[i % g.bins.len()]
+    while slot != 0usize {
+        let cut = g.spans[slot]
+        if cut.site == i {
+            distance = max(distance, min(y - cut.bottom, cut.top - y))
+        }
+        slot = cut.next
+    }
+    // Keep steep uninterrupted banks planar through the upper few metres.
+    let soil = y - h[i]
+    let bound = if soil > -5.0 && distance < -1.2 {
+        -5.0
+    } else {
+        -1.2
+    }
+    max(max(soil, distance), bound)
+}
+
+fn layer(g: Volume, h: [f32], i: usize, y: f32, weight: f32, upper: f32) -> f32 {
+    let low = sample(g, h, i, y)
+    let high = sample(g, h, i, y + 1.0)
+    low * (weight - upper) + high * upper
+}
+
+// Split each triangular prism into the exact same three tetrahedra as
+// the surface mesh. The shared diagonal runs from +Z to +X.
+pub fn density(g: Volume, h: [f32], p: vec3) -> f32 {
+    let x = clamp(p.x + 192.0, 0.0, 383.99996)
+    let z = clamp(p.z + 192.0, 0.0, 383.99996)
+    let i = z.trunc_i32().to_usize() * 385usize + x.trunc_i32().to_usize()
+    let u = x - x.floor()
+    let v = z - z.floor()
+    let y = p.y.floor()
+    let t = p.y - y
+    let right = min(u, 1.0 - v)
+    let left = min(v, 1.0 - u)
+    let mid = 1.0 - left - right
+    let j = if u + v < 1.0 {
+        i
+    } else {
+        i + 386usize
+    }
+    let a = layer(g, h, i + 385usize, y, left, max(0.0, t + left - 1.0))
+    let b = layer(g, h, j, y, mid, clamp(t - right, 0.0, mid))
+    let c = layer(g, h, i + 1usize, y, right, min(t, right))
+    a + b + c
+}
+
+pub fn gradient(g: Volume, h: [f32], p: vec3, step: f32) -> vec3 {
+    let x = vec3(step, 0.0, 0.0)
+    let y = vec3(0.0, step, 0.0)
+    let z = vec3(0.0, 0.0, step)
+    let n = vec3(density(g, h, p + x) - density(g, h, p - x), density(g, h, p + y) - density(g, h, p - y), density(g, h, p + z) - density(g, h, p - z))
+    n / max(0.00001, n.len())
+}
+
+pub fn intersect(g: Volume, h: [f32], origin: vec3, ray: vec3, limit: f32) -> f32 {
+    let mut near = 0.0
+    while near < limit {
+        let mut far = min(limit, near + 0.125)
+        if density(g, h, origin + ray * far) <= 0.0 {
+            for j in 0usize..11usize {
+                let m = (near + far) * 0.5
+                if density(g, h, origin + ray * m) > 0.0 {
+                    near = m
+                } else {
+                    far = m
+                }
+            }
+            return far
+        }
+        near = far
+    }
+    limit
+}
+
+pub fn local(g: Volume, h: [f32], p: vec2) -> bool {
+    let x = clamp(p.x.floor() + 192.0, 0.0, 383.0).trunc_i32().to_usize()
+    let z = clamp(p.y.floor() + 192.0, 0.0, 383.0).trunc_i32().to_usize()
+    let i = z * 385usize + x
+    let sites = [i, i + 1usize, i + 385usize, i + 386usize]
+    for k in 0usize..4usize {
+        let span = extent(g, h, sites[k])
+        if span.x < span.y {
+            return true
+        }
+    }
+    false
+}
+
+// Bound the available floor and headroom within a movement step. A
+// grounded player can only move 0.62m vertically per simulation tick.
+pub fn opening(g: Volume, h: [f32], p: vec3) -> vec2 {
+    let y = ground(h, p.x, p.z)
+    if p.y > y + 3.25 || !local(g, h, p.xz) {
+        return vec2(y, 385.8)
+    }
+    if density(g, h, p) <= 0.0 {
+        return vec2(400.0, -400.0)
+    }
+    let down = intersect(g, h, p, vec3(0.0, -1.0, 0.0), 2.35)
+    let up = intersect(g, h, p, vec3(0.0, 1.0, 0.0), 2.35)
+    vec2(p.y - down, p.y + up)
+}
+
+pub fn excavate(mut g: Volume, h: [f32], p: vec3) -> bool {
+    if g.used + 25usize >= g.spans.len() || p.y < -382.0 {
+        return false
+    }
+    let mut changed = false
+    let x = p.x.floor().trunc_i32()
+    let z = p.z.floor().trunc_i32()
+    for row in 0usize..4usize {
+        for col in 0usize..4usize {
+            let u = x + col.to_i32() - 1
+            let v = z + row.to_i32() - 1
+            if u < -192 || u > 192 || v < -192 || v > 192 {
+                continue
+            }
+            let i = ((v + 192) * 385 + u + 192).to_usize()
+            let r2 = (vec2(u.to_f32(), v.to_f32()) - p.xz).len_sq()
+            if r2 >= 2.76 {
+                continue
+            }
+            let radius = 1.04 * sqrt(2.76 - r2)
+            let low = max(-384.0, p.y - radius)
+            if low < h[i] {
+                insert(mut g, i, low, p.y + radius)
+                changed = true
+            }
+        }
+    }
+    changed
+}

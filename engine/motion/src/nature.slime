@@ -1,0 +1,125 @@
+//! What sets one species' manner apart from another's, beyond its skeleton
+//! and its gaits.
+
+use anatomy.{WOLF, BOAR, BEAR, FOX, HARE}
+
+@copy
+pub struct Nature {
+    /// Lift of the tail from its hanging rest at ease, at a run, in anger and
+    /// in alarm, in radians, and how stiffly it is held.
+    pub ease: f32,
+    pub run: f32,
+    pub proud: f32,
+    pub alarm: f32,
+    pub tail: f32,
+    /// How far the neck comes down under way, and how much farther at full
+    /// speed.
+    pub low: f32,
+    pub reach: f32,
+    /// Farthest the head turns to a side and how quickly it gets there.
+    pub neck: f32,
+    pub quick: f32,
+    /// Dip of the face when the mouth is at the ground.
+    pub browse: f32,
+    /// How wide the mouth hangs when out of breath.
+    pub pant: f32,
+    /// Seconds to lie down, and whether the forehand goes down first.
+    pub recline: f32,
+    pub kneels: bool,
+}
+
+pub fn nature(form: i32) -> Nature {
+    let deer = Nature {
+        ease: 0.0,
+        run: 0.5,
+        proud: 0.4,
+        alarm: 2.1,
+        tail: 13.0,
+        low: 0.12,
+        reach: 0.22,
+        neck: 2.3,
+        quick: 8.0,
+        browse: -0.8,
+        pant: 0.1,
+        recline: 2.6,
+        kneels: true,
+    }
+    match form {
+        WOLF => Nature {
+            ease: 0.12,
+            run: 0.85,
+            proud: 1.45,
+            alarm: -0.45,
+            tail: 8.0,
+            low: 0.38,
+            reach: 0.2,
+            neck: 1.9,
+            browse: -0.6,
+            pant: 0.34,
+            recline: 1.7,
+            kneels: false,
+            ..deer,
+        },
+        FOX => Nature {
+            ease: 0.05,
+            run: 0.45,
+            proud: 0.7,
+            alarm: -0.2,
+            tail: 7.0,
+            low: 0.35,
+            reach: 0.25,
+            neck: 1.9,
+            quick: 10.0,
+            browse: -0.6,
+            pant: 0.28,
+            recline: 1.2,
+            kneels: false,
+        },
+        BOAR => Nature {
+            ease: 0.0,
+            run: 1.2,
+            proud: 2.5,
+            alarm: 2.7,
+            tail: 14.0,
+            low: 0.05,
+            reach: 0.05,
+            neck: 0.95,
+            quick: 6.0,
+            browse: -0.3,
+            pant: 0.16,
+            recline: 2.2,
+            kneels: true,
+        },
+        BEAR => Nature {
+            ease: 0.0,
+            run: 0.0,
+            proud: 0.2,
+            alarm: 0.2,
+            tail: 14.0,
+            low: 0.2,
+            reach: 0.15,
+            neck: 1.5,
+            quick: 5.0,
+            browse: -0.6,
+            pant: 0.25,
+            recline: 2.8,
+            kneels: false,
+        },
+        HARE => Nature {
+            ease: 0.0,
+            run: -0.2,
+            proud: 0.5,
+            alarm: 0.5,
+            tail: 16.0,
+            low: 0.0,
+            reach: 0.45,
+            neck: 1.2,
+            quick: 13.0,
+            browse: -0.5,
+            pant: 0.06,
+            recline: 0.7,
+            kneels: false,
+        },
+        _ => deer,
+    }
+}

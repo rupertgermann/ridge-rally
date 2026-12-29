@@ -1,0 +1,145 @@
+//! One weather for the whole world. Light, rain, wind, sound and animals all
+//! read the same front, so a storm that darkens the sky also bends the grass,
+//! hides footsteps and carries scent.
+
+use crate.valley.{hash, ramp}
+
+@copy
+pub struct Climate {
+    /// Strength of the storm overhead, 0 to 1.
+    pub storm: f32,
+    /// Momentary wind strength, 0 to 1.
+    pub gust: f32,
+    /// Unit vector the wind blows toward.
+    pub wind: vec2,
+    /// Brightness of a lightning flash this instant, 0 to 1.
+    pub flash: f32,
+    /// Water standing on surfaces, 0 to 1. Outlasts the rain.
+    pub wet: f32,
+}
+
+@copy
+pub struct Bolt {
+    /// Identifies the strike, so each one is announced only once.
+    pub id: i32,
+    /// Seconds since the discharge. Negative before it.
+    pub age: f32,
+    /// Direction of the strike, in the same radians as the player's yaw.
+    pub bearing: f32,
+    /// Metres from the listener.
+    pub distance: f32,
+}
+
+/// A sine for angles that grow with the clock. Wrapped first, because beyond
+/// a thousand radians the library works in big numbers.
+pub fn wave(angle: f32) -> f32 {
+    sin(angle - 6.2831853 * floor(angle * 0.15915494 + 0.5))
+}
+
+/// Real seconds in a day of the game.
+pub const DAY: f32 = 2160.0
+
+// Two in five quarter days bring a storm, each at its own time, of its own
+// strength and between two and four and a half minutes long.
+fn front(date: f32) -> f32 {
+    let quarter = date * 4.0
+    let k = quarter.floor()
+    // The puddles of a world's first minute lie before its beginning.
+    let seed = (k.trunc_i32() + 1).to_u32() * 4u32 + 39u32
+    if hash(seed) > 0.4 {
+        return 0.0
+    }
+    let half = 0.12 + 0.13 * hash(seed + 1u32)
+    let middle = mix(half, 1.0 - half, hash(seed + 2u32))
+    ramp(1.0, 0.5, abs(quarter - k - middle) / half) * (0.78 + 0.22 * hash(seed + 3u32))
+}
+
+const SPELL: f32 = 6.7
+
+/// The strike nearest in time. Strikes only light the sky inside a storm.
+pub fn bolt(time: f32) -> Bolt {
+    let id = (time / SPELL).floor()
+    let seed = id.trunc_i32().to_u32() * 53u32
+    let moment = (id + 0.12 + 0.7 * hash(seed + 3u32)) * SPELL
+    let near = hash(seed + 7u32)
+    Bolt {
+        id: id.trunc_i32(),
+        age: time - moment,
+        bearing: 6.2831853 * hash(seed + 11u32),
+        distance: 240.0 + 3100.0 * near * near,
+    }
+}
+
+// Two or three return strokes flicker inside one flash.
+fn flicker(age: f32) -> f32 {
+    if age < 0.0 || age > 0.7 {
+        return 0.0
+    }
+    let first = exp(-age * 19.0)
+    let second = if age > 0.11 {
+        0.74 * exp(-(age - 0.11) * 13.0)
+    } else {
+        0.0
+    }
+    let third = if age > 0.27 {
+        0.43 * exp(-(age - 0.27) * 9.0)
+    } else {
+        0.0
+    }
+    first + second + third
+}
+
+/// The storms follow the date, in days since the world began, so they go on
+/// where they were when a saved world is opened again. Gusts and lightning
+/// only need the seconds since then.
+pub fn climate(time: f32, date: f32, realm: i32, burial: f32) -> Climate {
+    let open = if realm == 0 {
+        1.0 - burial
+    } else {
+        0.0
+    }
+    let storm = front(date) * open
+    let strike = bolt(time)
+    let power = ramp(0.46, 0.8, storm) * (1.0 - 0.72 * strike.distance / 3340.0)
+    let bearing = 0.42 + 0.55 * wave(time * 0.0091) + 0.21 * wave(time * 0.037 + 1.7)
+    let puff = 0.5 + 0.27 * wave(time * 0.31) + 0.23 * wave(time * 0.83 + 1.1 * wave(time * 0.17))
+    Climate {
+        storm,
+        gust: clamp((0.16 + 0.3 * puff + 0.62 * storm * (0.55 + 0.45 * puff)) * open, 0.0, 1.0),
+        wind: vec2(bearing.cos(), bearing.sin()),
+        flash: clamp(flicker(strike.age) * power, 0.0, 1.0),
+        wet: max(storm, 0.92 * front(date - 26.0 / DAY) * open),
+    }
+}
+
+test "weather stays bounded and only storms flash" {
+    for i in 0usize..4000usize {
+        let t = i.to_f32() * 3.7
+        let c = climate(t, t / DAY, 0, 0.0)
+        assert c.storm >= 0.0 && c.storm <= 1.0
+        assert c.gust >= 0.0 && c.gust <= 1.0
+        assert c.flash == 0.0 || c.storm > 0.46
+        assert abs(c.wind.len() - 1.0) < 0.001
+    }
+    assert climate(77.0, 0.54, 1, 0.0).storm == 0.0
+}
+
+test "a new world opens dry and storms stay the exception" {
+    let mut stormy = 0
+    let mut storms = 0
+    let mut last = 0.0
+    for i in 0..14400 {
+        let date = 0.3 + i.to_f32() / 480.0
+        let storm = front(date)
+        assert i > 100 || storm == 0.0
+        if storm > 0.5 {
+            stormy += 1
+        }
+        if storm > 0.0 && last == 0.0 {
+            storms += 1
+        }
+        last = storm
+    }
+    assert stormy > 1000 && stormy < 2200
+    assert storms > 35 && storms < 65
+}

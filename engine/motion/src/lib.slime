@@ -1,0 +1,381 @@
+//! How animals carry themselves. The simulation decides what an animal wants
+//! and where it is. This module decides what every bone does about it.
+
+use anatomy.{Plan, BONES, SPIDER}
+
+use sandbox.{Game, ground}
+
+pub mod foothold
+
+pub mod frame
+
+pub mod gait
+
+pub mod legs
+
+pub mod trunk
+
+pub mod neck
+
+pub mod head
+
+pub mod soft
+
+pub mod nature
+
+pub mod acts
+
+mod trial
+
+mod crawl
+
+// What the body is busy with. Walking, trotting and galloping need no act:
+// they follow from speed.
+pub const STAND: i32 = 0
+
+pub const GRAZE: i32 = 1
+
+pub const DRINK: i32 = 2
+
+pub const REST: i32 = 3
+
+pub const SLEEP: i32 = 4
+
+/// Frozen, head high, ears and eyes on whatever it noticed.
+pub const WATCH: i32 = 5
+
+/// Howl or roar, muzzle raised.
+pub const CALL: i32 = 6
+
+pub const SCRATCH: i32 = 7
+
+pub const SHAKE: i32 = 8
+
+/// Rooting with the snout, or digging.
+pub const ROOT: i32 = 9
+
+/// Low, slow and level toward prey.
+pub const STALK: i32 = 10
+
+/// Bared teeth, raised hackles, pawing the ground.
+pub const THREAT: i32 = 11
+
+/// The strike itself: bite, gore, swipe or kick. `clock` runs through it.
+pub const STRIKE: i32 = 12
+
+pub const REAR: i32 = 13
+
+pub const FLINCH: i32 = 14
+
+/// Tearing at a carcass.
+pub const FEED: i32 = 15
+
+pub const SWIM: i32 = 16
+
+/// Collapsing, then still. `clock` counts from the fatal wound.
+pub const DEAD: i32 = 17
+
+/// Everything the body needs to know this step.
+@copy
+pub struct Drive {
+    pub form: i32,
+    /// Ground position beneath the trunk.
+    pub at: vec3,
+    /// Unit heading, and how fast it is turning in radians per second.
+    pub dir: vec2,
+    pub turn: f32,
+    /// Speed over the ground in metres per second.
+    pub speed: f32,
+    pub scale: f32,
+    pub act: i32,
+    /// Seconds since the act began, and how long it lasts in all. Zero lasts
+    /// until the act changes.
+    pub clock: f32,
+    pub span: f32,
+    /// A point in the world worth looking at, and how much it matters.
+    pub look: vec3,
+    pub heed: f32,
+    pub fear: f32,
+    pub anger: f32,
+    /// 1 is unhurt. Wounded animals limp and droop.
+    pub vigor: f32,
+    /// Shortness of breath after a run, from 0 to 1.
+    pub winded: f32,
+    /// Direction the last blow travelled, for flinching and falling.
+    pub blow: vec3,
+    pub seed: u32,
+}
+
+/// Orientation and pivot of one bone in the world.
+@copy
+pub struct Bone {
+    pub x: vec3,
+    pub y: vec3,
+    pub z: vec3,
+    pub p: vec3,
+}
+
+pub struct Rig {
+    pub form: i32,
+    pub bone: [Bone; 40],
+    pub scale: f32,
+    pub velocity: vec3,
+    /// Feet that met the ground during this step, one bit per leg, and where
+    /// every foot is. The simulation turns them into sound.
+    pub fell: u32,
+    pub feet: [vec3; 8],
+    /// Seconds since this animal took its place here, plus a head start of
+    /// its own so that no two keep time.
+    age: f32,
+    at: vec3,
+    dir: vec2,
+    turning: f32,
+    /// Lean into a turn, in radians.
+    leaning: f32,
+    /// In a passage beneath the surface, where the terrain overhead says
+    /// nothing about the floor.
+    under: bool,
+    /// Ground beneath the shoulders and the hips, and its slope to the right.
+    ground: vec3,
+    grounding: vec3,
+    /// How far shoulders and hips have come down to keep the feet in reach.
+    sunk: vec2,
+    /// How far the shoulders have come down for a mouth that would not reach
+    /// the ground without them.
+    bow: f32,
+    /// How far the water carries the body, and where its surface is.
+    afloat: f32,
+    surface: f32,
+    leg: f32,
+    pace: i32,
+    gait: gait.Gait,
+    phase: f32,
+    /// Strides per second, metres per stride and the share spent standing.
+    tempo: f32,
+    length: f32,
+    duty: f32,
+    foot: [legs.Foot; 4],
+    limb: [legs.Fold; 4],
+    act: i32,
+    pose: acts.Pose,
+    posing: acts.Pose,
+    down: f32,
+    breath: f32,
+    /// How far a dying animal slides on, and for how long it has lain still.
+    slide: vec3,
+    still: f32,
+    /// Bend of the neck that last put the mouth where it belongs, and where
+    /// the mouth was.
+    stoop: f32,
+    muzzle: vec3,
+    /// Turn and lift of the head toward what matters, of the eyes within it,
+    /// and swivel and lay of each ear, each with its rate of change.
+    gaze: vec2,
+    gazing: vec2,
+    eyes: vec2,
+    eyeing: vec2,
+    ears: [vec2; 2],
+    earing: [vec2; 2],
+    tail: [soft.Sway; 4],
+    organs: [soft.Sway; 2],
+    crawl: crawl.Crawl,
+}
+
+pub fn turned(b: Bone, v: vec3) -> vec3 {
+    b.x * v.x + b.y * v.y + b.z * v.z
+}
+
+/// Where a point of the resting body is now.
+pub fn place(r: Rig, p: Plan, bone: usize, v: vec3) -> vec3 {
+    let b = r.bone[bone]
+    b.p + turned(b, (v - p.joint[bone]) * r.scale)
+}
+
+/// Height of the ground wherever the animal happens to be.
+pub fn level(r: Rig, h: [f32], p: vec2) -> f32 {
+    if r.under {
+        r.at.y
+    } else {
+        ground(h, p.x, p.y)
+    }
+}
+
+/// Snap to what the animal is doing, without easing from wherever the rig
+/// was.
+pub fn settle(mut r: Rig, p: Plan, d: Drive, g: Game, h: [f32]) {
+    if d.form == SPIDER {
+        r.form = d.form
+        crawl.land(mut r.crawl, d, g, h)
+        crawl.animate(mut r, p, d, g, h, 0.0)
+        return
+    }
+    r.form = d.form
+    r.scale = d.scale
+    r.age = 60.0 * frame.chance(d.seed ^ 17u32)
+    r.at = d.at
+    r.dir = d.dir
+    r.turning = d.turn
+    r.velocity = vec3(d.dir.x, 0.0, d.dir.y) * d.speed
+    r.leg = gait.leg(p)
+    r.pace = gait.choose(d.form, gait.WALK, p, d.speed, d.fear)
+    r.phase = frame.chance(d.seed)
+    r.slide = vec3(0.0)
+    r.sunk = vec2(0.0)
+    r.bow = 0.0
+    r.still = 0.0
+    r.act = d.act
+    r.down = if lying(d.act) {
+        1.0
+    } else {
+        0.0
+    }
+    legs.plant(mut r, p, stand(d, vec3(0.0)), g, h)
+    // The head looks from where it was, so it takes two passes to find it.
+    advance(mut r, p, d, g, h, 0.0, 60.0)
+    advance(mut r, p, d, g, h, 0.0, 60.0)
+}
+
+fn lying(act: i32) -> bool {
+    act == REST || act == SLEEP
+}
+
+fn stand(d: Drive, slide: vec3) -> Bone {
+    let x = vec3(d.dir.x, 0.0, d.dir.y)
+    let y = vec3(0.0, 1.0, 0.0)
+    Bone { x, y, z: cross(x, y), p: d.at + slide }
+}
+
+/// Measure how the animal is really moving, whatever it was asked to do.
+fn track(mut r: Rig, d: Drive, dt: f32) {
+    if dt <= 0.0 {
+        return
+    }
+    let share = 1.0 - exp(-18.0 * dt)
+    let moved = (d.at - r.at) * vec3(1.0, 0.0, 1.0) / dt
+    r.velocity = r.velocity + (moved - r.velocity) * share
+    let turn = frame.slant(r.dir.x * d.dir.y - r.dir.y * d.dir.x) / dt
+    r.turning += (turn - r.turning) * share
+    r.age += dt
+}
+
+pub fn animate(mut r: Rig, p: Plan, d: Drive, g: Game, h: [f32], dt: f32) {
+    if d.form == SPIDER {
+        crawl.animate(mut r, p, d, g, h, dt)
+        return
+    }
+    r.fell = 0u32
+    if d.act == DEAD && r.still > 3.0 && (d.at - r.at).len_sq() < 0.000001 {
+        return
+    }
+    advance(mut r, p, d, g, h, dt, dt)
+}
+
+/// Move the legs on by `dt` and let everything that eases do so for `soak`.
+fn advance(mut r: Rig, p: Plan, d: Drive, g: Game, h: [f32], dt: f32, soak: f32) {
+    let size = p.height * d.scale
+    if d.act == DEAD && r.act != DEAD {
+        let far = r.velocity.len() * 0.3
+        r.slide = r.velocity * (0.3 * min(1.0, 0.8 * size / max(far, 0.001)))
+    }
+    track(mut r, d, dt)
+    r.act = d.act
+    r.scale = d.scale
+    r.under = g.realm == 0 && d.at.y < ground(h, d.at.x, d.at.z) - 1.0
+    let n = nature.nature(d.form)
+    r.down = clamp(r.down + soak / n.recline * if lying(d.act) {
+        1.0
+    } else {
+        -1.3 - d.fear - 1.5 * d.speed / p.walk
+    }, 0.0, 1.0)
+    let fallen = if d.act == DEAD {
+        d.clock / acts.collapse(size)
+    } else {
+        0.0
+    }
+    // Water carries whatever does not reach the bottom, dead or alive.
+    let borne = d.act == SWIM || !r.under && d.at.y < 0.0 && d.at.y > ground(h, d.at.x, d.at.z) + 0.05 * size
+    r.still = if fallen > 2.5 && !borne {
+        r.still + soak
+    } else {
+        0.0
+    }
+    let mut root = stand(d, r.slide * (1.0 - exp(-2.5 * fallen)))
+    let speed = r.velocity.len()
+    let leg = r.leg * r.scale
+    r.pace = gait.choose(r.form, r.pace, p, speed, d.fear)
+    gait.turn_into(mut r.gait, gait.gait(r.form, r.pace), 1.0 - exp(-3.0 * max(r.tempo, 1.0) * soak))
+    r.length = gait.stride(r.gait, leg, speed) * mix(0.96, 1.04, frame.chance(d.seed ^ 19u32))
+    r.duty = gait.duty(r.gait, leg, r.length)
+    r.tempo = speed / r.length
+    r.phase = fract(r.phase + r.tempo * dt)
+    r.at = d.at
+    r.dir = d.dir
+    let blow = vec2(dot(d.blow, root.x), dot(d.blow, root.z)) / max(d.blow.len(), 0.001)
+    let side = if d.seed & 1u32 == 0u32 {
+        -1.0
+    } else {
+        1.0
+    }
+    let scene = acts.Scene {
+        d,
+        n,
+        age: r.age,
+        down: r.down,
+        low: vec2(r.pose.fore, r.pose.hind),
+        side,
+        size,
+        blow,
+        afloat: r.afloat,
+    }
+    let slow = frame.ease(acts.haste(d.act, size), soak)
+    let goal = acts.pose(scene, p)
+    comptime for f in acts.Pose.fields {
+        frame.follow(slow, mut r.pose.(f), mut r.posing.(f), goal.(f))
+    }
+    let lean = clamp(atan2(speed * r.turning, 9.81), -0.6, 0.6)
+    r.leaning += (lean - r.leaning) * (1.0 - exp(-7.0 * soak))
+    r.surface = max(d.at.y, 0.0)
+    r.afloat += (if borne {
+        1.0
+    } else {
+        0.0
+    } - r.afloat) * (1.0 - exp(-4.0 * soak))
+    root.p.y = mix(root.p.y, r.surface + (0.012 * frame.wave(0.4 * r.age) - acts.DRAUGHT) * size, r.afloat)
+    let limbs = legs.relax(mut r, acts.limbs(scene, p), soak)
+    trunk.feel(mut r, p, root, h, soak)
+    legs.step(mut r, p, root, g, h, limbs, 16.0, dt)
+    // The feet of a swimmer throw nothing up.
+    let going = frame.ramp(0.1, 0.8, speed / p.walk) * (1.0 - r.afloat)
+    let mut beat = gait.beat(r.gait, leg, r.phase, r.duty, r.tempo, going)
+    gait.favour(mut beat, acts.lame(d.seed), frame.ramp(0.65, 0.3, d.vigor), leg)
+    trunk.carry(mut r, p, d, root, beat, soak)
+    head.carry(mut r, p, d, n, beat, h, soak)
+    soft.tail(mut r, p, n, h, dt)
+    soft.flesh(mut r, p, d, dt)
+    for k in 0usize..4usize {
+        legs.reach(mut r, p, k, limbs[k], h)
+    }
+}
+
+/// Three rows per bone that carry rest-pose points into the world.
+pub fn write(r: Rig, p: Plan, mut row: [f32]) {
+    let k = r.scale
+    for i in 0usize..BONES {
+        let b = r.bone[i]
+        let j = p.joint[i] * k
+        let shift = b.p - turned(b, j)
+        let at = i * 12usize
+        row[at] = b.x.x * k
+        row[at + 1usize] = b.y.x * k
+        row[at + 2usize] = b.z.x * k
+        row[at + 3usize] = shift.x
+        row[at + 4usize] = b.x.y * k
+        row[at + 5usize] = b.y.y * k
+        row[at + 6usize] = b.z.y * k
+        row[at + 7usize] = shift.y
+        row[at + 8usize] = b.x.z * k
+        row[at + 9usize] = b.y.z * k
+        row[at + 10usize] = b.z.z * k
+        row[at + 11usize] = shift.z
+    }
+}

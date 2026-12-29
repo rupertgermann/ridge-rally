@@ -1,0 +1,701 @@
+//! The country as an animal finds it: what blocks a body, how deep the water
+//! is, where the cover lies and which way leads around an obstacle.
+
+use motion.foothold.{foothold}
+
+use sandbox.{Game, Tree, ground, height}
+
+use sandbox.volume.{density}
+
+use crate.mesh.{deposit, drip, pavement}
+
+use crate.shaft.{enclosed}
+
+use crate.valley.{ramp}
+
+use crate.wildlife.compass.{heading, roll, unit}
+
+/// Ground that nothing can stand on is reported this high.
+pub const NOWHERE: f32 = 400.0
+
+/// Animals keep this far inside the region.
+pub const RIM: f32 = 187.0
+
+// Half-metre cells carry obstacles, four-metre cells carry routes and
+// eight-metre cells carry the density of the forest.
+const FINE: usize = 768
+
+const COARSE: usize = 96
+
+const GROVE: usize = 48
+
+// The steepest ground a hoof or paw can hold, as rise over run.
+const HOLD: f32 = 1.3
+
+/// How a body gets about.
+@copy
+pub struct Tread {
+    pub burrows: bool,
+    /// Steepest rise per metre and deepest water it will walk through.
+    pub climb: f32,
+    pub wade: f32,
+    /// Out of its depth, or with no other way to go.
+    pub swims: bool,
+}
+
+pub struct Land {
+    solid: [u32; 18432],
+    cellar: [u32; 4608],
+    // One-metre cells too steep to stand on.
+    sheer: [u32; 4608],
+    height: [f32; 9216],
+    // Where in a coarse cell a route passes, clear of trees and rocks.
+    station: [vec2; 9216],
+    trees: [f32; 2304],
+    /// Hearths and lanterns near the player: position on the map and reach.
+    pub fires: [vec3; 8],
+    pub burning: usize,
+    // Workings of the route search.
+    cost: [f32; 9216],
+    from: [u32; 9216],
+    heap: [vec2; 8192],
+}
+
+fn fine_cell(p: vec2) -> usize {
+    let x = clamp((p.x + 192.0) * 2.0, 0.0, 767.0).trunc_i32().to_usize()
+    let z = clamp((p.y + 192.0) * 2.0, 0.0, 767.0).trunc_i32().to_usize()
+    x + z * FINE
+}
+
+fn metre_cell(p: vec2) -> usize {
+    let x = clamp(p.x + 192.0, 0.0, 383.0).trunc_i32().to_usize()
+    let z = clamp(p.y + 192.0, 0.0, 383.0).trunc_i32().to_usize()
+    x + z * 384usize
+}
+
+fn marked(bits: [u32], k: usize) -> bool {
+    bits[k / 32usize] & 1u32 << (k % 32usize).to_u32() != 0u32
+}
+
+fn mark(mut bits: [u32], k: usize) {
+    bits[k / 32usize] |= 1u32 << (k % 32usize).to_u32()
+}
+
+// Block every fine cell whose centre lies in a rounded box.
+fn plug(mut solid: [u32], center: vec2, half: f32, radius: f32) {
+    let r = half + radius
+    let low = center - vec2(r)
+    let cells = (r * 4.0).ceil().trunc_i32() + 1
+    for j in 0..cells {
+        for i in 0..cells {
+            let k = fine_cell(low + vec2(i.to_f32(), j.to_f32()) * 0.5)
+            let at = vec2((k % FINE).to_f32(), (k / FINE).to_f32()) * 0.5 + vec2(0.25 - 192.0)
+            let d = at - center
+            let outside = vec2(max(0.0, abs(d.x) - half), max(0.0, abs(d.y) - half))
+            if outside.len_sq() < radius * radius {
+                mark(mut solid, k)
+            }
+        }
+    }
+}
+
+fn obstructed(land: Land, p: vec2) -> bool {
+    marked(land.solid, fine_cell(p))
+}
+
+fn passable(land: Land, p: vec2) -> bool {
+    !obstructed(land, p) && !marked(land.sheer, metre_cell(p))
+}
+
+// Find the cliffs. Below the surface they stop nobody, since bodies float, and
+// what lives in the caverns clings to the walls.
+fn scarp(mut sheer: [u32], g: Game, h: [f32], x: usize, z: usize) {
+    let i = x + z * 385usize
+    let a = h[i]
+    let b = h[i + 1usize]
+    let c = h[i + 385usize]
+    let d = h[i + 386usize]
+    let cliff = g.realm != 1 && a + b + c + d > 0.0 && vec2(b - a + d - c, c - a + d - b).len() > 2.0 * HOLD
+    let k = x + z * 384usize
+    if marked(sheer, k) != cliff {
+        sheer[k / 32usize] ^= 1u32 << (k % 32usize).to_u32()
+    }
+}
+
+/// Trees around a point, from 0 in the open to 1 in deep forest.
+pub fn cover(land: Land, p: vec2) -> f32 {
+    let q = (p + vec2(188.0)) / 8.0
+    let x = clamp(q.x, 0.0, 45.99)
+    let z = clamp(q.y, 0.0, 45.99)
+    let k = x.trunc_i32().to_usize() + z.trunc_i32().to_usize() * GROVE
+    let u = x - x.floor()
+    let v = z - z.floor()
+    let near = mix(land.trees[k], land.trees[k + 1usize], u)
+    let far = mix(land.trees[k + GROVE], land.trees[k + GROVE + 1usize], u)
+    min(1.0, mix(near, far, v) * 0.22)
+}
+
+/// Height of the ground if a body fits there, or `NOWHERE`.
+pub fn footing(land: Land, g: Game, h: [f32], burrows: bool, p: vec2) -> f32 {
+    if max(abs(p.x), abs(p.y)) >= 190.0 {
+        return NOWHERE
+    }
+    if burrows && g.realm != 1 {
+        if marked(land.cellar, metre_cell(p)) {
+            return NOWHERE
+        }
+        return foothold(g, h, true, p)
+    }
+    if !passable(land, p) || enclosed(g, p) {
+        return NOWHERE
+    }
+    if burrows {
+        return foothold(g, h, true, p)
+    }
+    let y = ground(h, p.x, p.y)
+    if density(g.cuts, h, vec3(p.x, y - 0.32, p.y)) > 0.0 {
+        return NOWHERE
+    }
+    y
+}
+
+/// How far a body can go from `p` in one direction before something stops it.
+pub fn clearway(land: Land, g: Game, h: [f32], t: Tread, p: vec3, dir: vec2, limit: f32) -> f32 {
+    let mut y = p.y
+    let mut gone = 0.0
+    while gone < limit {
+        // Look closely at the next step and more loosely at what lies beyond.
+        let next = min(limit, gone + clamp(0.5 * gone, 0.1, 0.55))
+        let q = p.xz + dir * next
+        let floor = footing(land, g, h, t.burrows, q)
+        // Down a steep bank is easier than up.
+        let rise = max(floor, -t.wade) - max(y, -t.wade)
+        let steep = rise > t.climb * (next - gone) + 0.04 || rise < -2.0 * t.climb * (next - gone) - 0.1
+        if floor == NOWHERE || floor < -t.wade && !t.swims || steep {
+            return gone
+        }
+        y = floor
+        gone = next
+    }
+    limit
+}
+
+/// How much of `b` shows from `a`: nothing behind a rise, less behind trees.
+pub fn glimpse(land: Land, h: [f32], a: vec3, b: vec3) -> f32 {
+    let delta = b - a
+    let steps = clamp(delta.xz.len() * 1.1, 1.0, 90.0).trunc_i32()
+    let mut view = 1.0
+    let mut behind = false
+    for k in 1..steps {
+        let q = a + delta * (k.to_f32() / steps.to_f32())
+        if ground(h, q.x, q.z) > q.y {
+            return 0.0
+        }
+        let blocked = obstructed(land, q.xz)
+        if blocked && !behind {
+            view *= 0.5
+        }
+        behind = blocked
+    }
+    view
+}
+
+/// Take stock of a rectangle after trees fell, rocks broke or walls went up.
+pub fn survey(mut land: Land, g: Game, h: [f32], trees: [Tree], low: vec2, high: vec2) {
+    // Whole words cover sixteen metres. Widen the rectangle to match.
+    let west = clamp((low.x + 192.0) / 16.0, 0.0, 23.0).trunc_i32()
+    let east = clamp((high.x + 192.0) / 16.0, 0.0, 23.0).trunc_i32() + 1
+    let north = clamp(low.y + 192.0, 0.0, 383.0).trunc_i32()
+    let south = clamp(high.y + 192.0, 0.0, 383.0).trunc_i32() + 1
+    for row in north.to_usize() * 2usize..south.to_usize() * 2usize {
+        for word in west.to_usize()..east.to_usize() {
+            land.solid[row * 24usize + word] = 0u32
+        }
+    }
+    for z in north.to_usize()..south.to_usize() {
+        for x in west.to_usize() * 16usize..east.to_usize() * 16usize {
+            scarp(mut land.sheer, g, h, x, z)
+        }
+    }
+    let x0 = (west * 16 - 192).to_f32()
+    let x1 = (east * 16 - 192).to_f32()
+    let z0 = (north - 192).to_f32()
+    let z1 = (south - 192).to_f32()
+    let mut paved = [0u32; 4608]
+    pavement(g, h, mut paved)
+    for z in north - 3..south + 3 {
+        for x in west * 16 - 3..east * 16 + 3 {
+            let grid = vec2(x.to_f32() - 192.0, z.to_f32() - 192.0)
+            let rock = deposit(g, h, paved, grid, false)
+            if rock.size > 0.39 && !rock.depleted {
+                plug(mut land.solid, rock.center.xz, 0.0, rock.size * 0.74 + 0.2)
+            }
+            if g.realm == 1 {
+                let stalagmite = drip(h, grid)
+                if stalagmite.height > 0.0 {
+                    plug(mut land.solid, stalagmite.at, 0.0, stalagmite.girth + 0.3)
+                }
+            }
+        }
+    }
+    for i in 0usize..land.trees.len() {
+        land.trees[i] = 0.0
+    }
+    for i in 0usize..trees.len() {
+        let t = trees[i]
+        if t.cut {
+            continue
+        }
+        let k = clamp((t.x + 192.0) / 8.0, 0.0, 47.0).trunc_i32() + clamp((t.z + 192.0) / 8.0, 0.0, 47.0).trunc_i32() * 48
+        land.trees[k.to_usize()] += 1.0
+        if t.x > x0 - 1.0 && t.x < x1 + 1.0 && t.z > z0 - 1.0 && t.z < z1 + 1.0 {
+            plug(mut land.solid, vec2(t.x, t.z), 0.0, max(0.12, t.height * 0.018) + 0.3)
+        }
+    }
+    for i in 0usize..land.cellar.len() {
+        land.cellar[i] = 0u32
+    }
+    for i in 0usize..g.count.to_usize() {
+        let b = g.blocks[i]
+        let center = vec2(b.x.to_f32() + 0.5, b.z.to_f32() + 0.5)
+        let bottom = b.y.to_f32() - ground(h, center.x, center.y)
+        if bottom < 1.3 && bottom + height(b) > 0.3 {
+            plug(mut land.solid, center, 0.5, 0.3)
+        } else if bottom < -2.0 {
+            mark(mut land.cellar, metre_cell(center))
+        }
+    }
+    for j in north.to_usize() / 4usize..(south.to_usize() + 3usize) / 4usize {
+        for i in west.to_usize() * 4usize..east.to_usize() * 4usize {
+            crossing(mut land, g, h, i + j * COARSE)
+        }
+    }
+}
+
+// A route may cross a coarse cell if most of it is open and not too steep.
+fn crossing(mut land: Land, g: Game, h: [f32], k: usize) {
+    let center = vec2((k % COARSE).to_f32(), (k / COARSE).to_f32()) * 4.0 - vec2(190.0)
+    let around = [vec2(1.2, 0.0), vec2(-1.2, 0.0), vec2(0.0, 1.2), vec2(0.0, -1.2), vec2(0.0)]
+    let mut free = 0
+    let mut p = center
+    for i in 0usize..5usize {
+        if footing(land, g, h, g.realm == 1, center + around[i]) != NOWHERE {
+            free += 1
+            p = center + around[i]
+        }
+    }
+    land.station[k] = p
+    let y = ground(h, p.x, p.y)
+    let steep = y > 0.0 && steepness(h, p) > 0.95
+    land.height[k] = if free < 3 || steep || max(abs(p.x), abs(p.y)) > RIM {
+        NOWHERE
+    } else {
+        y
+    }
+}
+
+pub fn steepness(h: [f32], p: vec2) -> f32 {
+    grade(h, p, 1.2).len()
+}
+
+pub fn grade(h: [f32], p: vec2, reach: f32) -> vec2 {
+    vec2(ground(h, p.x + reach, p.y) - ground(h, p.x - reach, p.y), ground(h, p.x, p.y + reach) - ground(h, p.x, p.y - reach)) / (2.0 * reach)
+}
+
+fn coarse_cell(p: vec2) -> usize {
+    let x = clamp((p.x + 192.0) / 4.0, 0.0, 95.0).trunc_i32().to_usize()
+    let z = clamp((p.y + 192.0) / 4.0, 0.0, 95.0).trunc_i32().to_usize()
+    x + z * COARSE
+}
+
+// Whether neither trees, rocks nor cliffs lie between two stations.
+fn linked(land: Land, a: vec2, b: vec2) -> bool {
+    for k in 1usize..11usize {
+        if !passable(land, mix(a, b, 0.1 * k.to_f32())) {
+            return false
+        }
+    }
+    true
+}
+
+/// The next corner on the way to a goal.
+@copy
+pub struct Leg {
+    pub at: vec2,
+    pub found: bool,
+    pub swims: bool,
+}
+
+// Smallest first. The first number of an entry is its key.
+fn push(mut heap: [vec2], mut n: usize, entry: vec2) {
+    if n == heap.len() {
+        return
+    }
+    let mut i = n
+    n += 1usize
+    while i > 0usize {
+        let up = (i - 1usize) / 2usize
+        if heap[up].x <= entry.x {
+            break
+        }
+        heap[i] = heap[up]
+        i = up
+    }
+    heap[i] = entry
+}
+
+fn pop(mut heap: [vec2], mut n: usize) -> vec2 {
+    let top = heap[0]
+    n -= 1usize
+    let last = heap[n]
+    let mut i = 0usize
+    loop {
+        let mut child = 2usize * i + 1usize
+        if child >= n {
+            break
+        }
+        if child + 1usize < n && heap[child + 1usize].x < heap[child].x {
+            child += 1usize
+        }
+        if heap[child].x >= last.x {
+            break
+        }
+        heap[i] = heap[child]
+        i = child
+    }
+    heap[i] = last
+    top
+}
+
+/// Look for a way, straight if possible and around the lake if need be. Only
+/// a leg without a dry alternative leads through deep water.
+pub fn route(mut land: Land, g: Game, h: [f32], t: Tread, p: vec3, goal: vec2) -> Leg {
+    let direct = Leg { at: goal, found: true, swims: false }
+    let delta = goal - p.xz
+    let far = delta.len()
+    if t.burrows && g.realm != 1 || far < 3.0 || clearway(land, g, h, t, p, delta / far, far) >= far - 1.5 {
+        return direct
+    }
+    let start = coarse_cell(p.xz)
+    let end = coarse_cell(goal)
+    if start == end {
+        return direct
+    }
+    for i in 0usize..land.cost.len() {
+        land.cost[i] = 1000000.0
+    }
+    land.cost[start] = 0.0
+    land.from[start] = start.to_u32()
+    let mut open = 0usize
+    push(mut land.heap, mut open, vec2(far, start.to_f32()))
+    while open > 0usize {
+        let entry = pop(mut land.heap, mut open)
+        let k = entry.y.trunc_i32().to_usize()
+        if k == end {
+            return corner(land, g, h, t, p, start, end)
+        }
+        // The way out of the first cell starts where the animal stands.
+        let place = if k == start {
+            p.xz
+        } else {
+            land.station[k]
+        }
+        let from = if k == start {
+            p.y
+        } else {
+            land.height[k]
+        }
+        let here = land.cost[k]
+        // A shorter way to this cell has been followed already.
+        if entry.x > here + (place - goal).len() + 0.01 {
+            continue
+        }
+        let cx = (k % COARSE).to_i32()
+        let cz = (k / COARSE).to_i32()
+        for step in 0..9 {
+            let dx = step % 3 - 1
+            let dz = step / 3 - 1
+            let x = cx + dx
+            let z = cz + dz
+            if step == 4 || x < 0 || z < 0 || x > 95 || z > 95 {
+                continue
+            }
+            let next = (x + z * 96).to_usize()
+            let y = land.height[next]
+            if y == NOWHERE && next != end {
+                continue
+            }
+            let span = 4.0 * sqrt((dx * dx + dz * dz).to_f32())
+            let rise = if from == NOWHERE || y == NOWHERE {
+                0.0
+            } else {
+                (max(y, -1.0) - max(from, -1.0)) / span
+            }
+            // Down is easier than up, as it is for `clearway`.
+            if rise > t.climb * 0.85 || rise < -1.7 * t.climb {
+                continue
+            }
+            let water = if y < -t.wade {
+                7.0
+            } else {
+                1.0
+            }
+            let cost = here + span * water * (1.0 + 1.6 * abs(rise))
+            if cost < land.cost[next] && (next == end || linked(land, place, land.station[next])) {
+                land.cost[next] = cost
+                land.from[next] = k.to_u32()
+                push(mut land.heap, mut open, vec2(cost + (land.station[next] - goal).len(), next.to_f32()))
+            }
+        }
+    }
+    Leg { at: p.xz, found: false, swims: false }
+}
+
+// Walk the search back from the goal and head for the farthest point on it
+// that can be reached in a straight line.
+fn corner(land: Land, g: Game, h: [f32], t: Tread, p: vec3, start: usize, end: usize) -> Leg {
+    let mut chain = [0usize; 12]
+    let mut length = 0usize
+    let mut k = end
+    while k != start {
+        chain[length % 12usize] = k
+        length += 1usize
+        k = land.from[k].to_usize()
+    }
+    // The chain keeps the dozen cells nearest to the start.
+    let mut best = land.station[chain[(length - 1usize) % 12usize]]
+    let mut open = false
+    // Whoever stands on the first station already has to go on from there.
+    let from = if (land.station[start] - p.xz).len() < 0.6 {
+        1usize
+    } else {
+        0usize
+    }
+    for back in from..min(length, 12usize) + 1usize {
+        let at = land.station[if back == 0usize {
+            start
+        } else {
+            chain[(length - back) % 12usize]
+        }]
+        if reachable(land, g, h, t, p, at) {
+            best = at
+            open = true
+        }
+    }
+    Leg { at: best, found: true, swims: !open && lowest(h, p.xz, best) < -t.wade }
+}
+
+fn reachable(land: Land, g: Game, h: [f32], t: Tread, p: vec3, at: vec2) -> bool {
+    let delta = at - p.xz
+    let far = delta.len()
+    far < 0.5 || clearway(land, g, h, t, p, delta / far, far) >= far - 0.5
+}
+
+fn lowest(h: [f32], a: vec2, b: vec2) -> f32 {
+    let mut y = NOWHERE
+    for k in 0usize..9usize {
+        let q = mix(a, b, 0.125 * k.to_f32())
+        y = min(y, ground(h, q.x, q.y))
+    }
+    y
+}
+
+// The last dry spot on the way from land to water.
+fn brink(h: [f32], land: vec2, water: vec2) -> vec2 {
+    let mut dry = land
+    let mut deep = water
+    for i in 0usize..6usize {
+        let mid = (dry + deep) * 0.5
+        if ground(h, mid.x, mid.y) > 0.0 {
+            dry = mid
+        } else {
+            deep = mid
+        }
+    }
+    dry
+}
+
+/// The edge of the water straight ahead of `p` or behind it, or `other` if
+/// there is none within a few steps.
+pub fn waterline(h: [f32], p: vec2, dir: vec2, other: vec2) -> vec2 {
+    let wet = ground(h, p.x, p.y) <= 0.0
+    let step = dir * if wet {
+        -1.0
+    } else {
+        1.0
+    }
+    for k in 1..6 {
+        let q = p + step * k.to_f32()
+        if (ground(h, q.x, q.y) <= 0.0) != wet {
+            return if wet {
+                brink(h, q, q - step)
+            } else {
+                brink(h, q - step, q)
+            }
+        }
+    }
+    other
+}
+
+/// The nearest place where the ground dips under water: a point on the
+/// waterline and the direction out onto the water.
+pub fn shore(land: Land, g: Game, h: [f32], p: vec2, limit: f32) -> vec4 {
+    let mut r = 1.0
+    while r < limit {
+        for k in 0usize..16usize {
+            let dir = heading(0.3926991 * k.to_f32())
+            let q = p + dir * r
+            if ground(h, q.x, q.y) > -0.1 || max(abs(q.x), abs(q.y)) > RIM {
+                continue
+            }
+            let dry = brink(h, p + dir * max(0.0, r - 3.0), q)
+            let stand = dry - dir * 1.1
+            let y = footing(land, g, h, false, stand)
+            if y != NOWHERE && y > -0.1 && y < 0.9 {
+                return vec4(dry, dir)
+            }
+        }
+        r += 1.2 + r * 0.05
+    }
+    vec4(NOWHERE)
+}
+
+/// The nearest bank that a swimmer can climb, preferably not where the trouble
+/// is. `NOWHERE` if there is none about.
+pub fn bank(land: Land, g: Game, h: [f32], t: Tread, p: vec3, trouble: vec2) -> vec2 {
+    let mut best = 1000.0
+    let mut found = vec2(NOWHERE)
+    for k in 0usize..24usize {
+        let dir = heading(0.2617994 * k.to_f32())
+        let wary = 1.0 + max(0.0, dot(dir, trouble))
+        let mut r = 1.0
+        while r * wary < best && r < 90.0 {
+            let q = p.xz + dir * r
+            if ground(h, q.x, q.y) > 0.15 {
+                if max(abs(q.x), abs(q.y)) < RIM && clearway(land, g, h, t, p, dir, r) >= r {
+                    best = r * wary
+                    found = q
+                }
+                break
+            }
+            r += 1.0 + 0.05 * r
+        }
+    }
+    found
+}
+
+/// Search a ring for level ground with the wanted amount of cover, shunning
+/// one place. Returns `NOWHERE` when nothing will do.
+pub fn prospect(land: Land, g: Game, h: [f32], center: vec2, near: f32, far: f32, want: f32, shun: vec2, mut luck: u32) -> vec2 {
+    let mut best = -1.0
+    let mut found = vec2(NOWHERE)
+    for i in 0usize..18usize {
+        let dir = heading(6.2831853 * roll(mut luck))
+        let p = center + dir * mix(near, far, sqrt(roll(mut luck)))
+        if max(abs(p.x), abs(p.y)) > RIM {
+            continue
+        }
+        let y = footing(land, g, h, false, p)
+        if y == NOWHERE || y < 0.35 {
+            continue
+        }
+        let score = 1.2 - 1.5 * abs(cover(land, p) - want) - 1.7 * steepness(h, p) - 1.3 * ramp(34.0, 9.0, (p - shun).len()) + 0.35 * roll(mut luck)
+        if score > best {
+            best = score
+            found = p
+        }
+    }
+    found
+}
+
+/// A way that ends sooner than this leads nobody out of trouble.
+pub const CORNER: f32 = 5.0
+
+/// The best line out of trouble: long, clear and toward cover, and not merely
+/// away. Returns a unit direction and how far it runs.
+pub fn escape(land: Land, g: Game, h: [f32], t: Tread, p: vec3, away: vec2, dir: vec2, lean: vec2) -> vec3 {
+    let mut best = -100.0
+    let mut line = vec3(away, 0.0)
+    for k in 0usize..16usize {
+        let d = heading(0.3926991 * k.to_f32())
+        let safety = dot(d, away)
+        if safety < -0.25 {
+            continue
+        }
+        let far = clearway(land, g, h, t, p, d, 26.0)
+        let end = p.xz + d * far
+        let hidden = cover(land, end)
+        let wet = if ground(h, end.x, end.y) < -t.wade {
+            1.0
+        } else {
+            0.0
+        }
+        let trapped = 2.0 * max(0.0, 1.0 - far / CORNER)
+        let score = 1.5 * safety + 0.075 * far + 0.7 * hidden + 0.35 * dot(d, dir) + 0.8 * dot(d, lean) - 1.3 * wet - trapped
+        if score > best {
+            best = score
+            line = vec3(d, far)
+        }
+    }
+    line
+}
+
+/// Find the fires near the player that keep animals away.
+pub fn tend(mut land: Land, g: Game) {
+    land.burning = 0usize
+    for i in 0usize..g.count.to_usize() {
+        let b = g.blocks[i]
+        if b.kind != 7 && b.kind != 8 || land.burning == land.fires.len() {
+            continue
+        }
+        let p = vec2(b.x.to_f32() + 0.5, b.z.to_f32() + 0.5)
+        if (p - g.eye.xz).len_sq() < 1600.0 && abs(b.y.to_f32() - g.eye.y) < 9.0 {
+            land.fires[land.burning] = vec3(p, if b.kind == 8 {
+                10.0
+            } else {
+                6.0
+            })
+            land.burning += 1usize
+        }
+    }
+}
+
+/// How deep in the glow of a fire a point lies, from 0 to 1.
+pub fn firelight(land: Land, p: vec2) -> f32 {
+    let mut glow = 0.0
+    for i in 0usize..land.burning {
+        let fire = land.fires[i]
+        glow = max(glow, ramp(fire.z, fire.z * 0.7, (p - fire.xy).len()))
+    }
+    glow
+}
+
+/// Move a point out of the glow of every fire.
+pub fn dim(land: Land, p: vec2) -> vec2 {
+    let mut q = p
+    for i in 0usize..land.burning {
+        let fire = land.fires[i]
+        let d = q - fire.xy
+        if d.len() < fire.z {
+            q = fire.xy + unit(d, vec2(1.0, 0.0)) * fire.z
+        }
+    }
+    q
+}
+
+test "the route heap yields its entries in order" {
+    let mut heap = [vec2(0.0); 64]
+    let mut n = 0usize
+    let mut luck = 91u32
+    for i in 0usize..64usize {
+        push(mut heap, mut n, vec2(roll(mut luck), i.to_f32()))
+    }
+    push(mut heap, mut n, vec2(-1.0, 0.0))
+    assert n == 64usize
+    let mut last = -1.0
+    while n > 0usize {
+        let top = pop(mut heap, mut n)
+        assert top.x >= last
+        last = top.x
+    }
+}

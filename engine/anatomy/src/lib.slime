@@ -1,0 +1,283 @@
+//! Skeletons shared by the sculptor and the simulation. The sculptor wraps
+//! flesh around these joints and the simulation moves them, so a hock bends
+//! exactly where its tendon was modelled.
+//!
+//! Model space is in metres: x runs forward, y up and z to the animal's
+//! right. The animal stands on y = 0 with the origin beneath its trunk.
+//! In this rest pose every bone frame is aligned with the model axes.
+
+pub mod deer
+
+pub mod wolf
+
+pub mod boar
+
+pub mod bear
+
+pub mod fox
+
+pub mod hare
+
+pub mod spider
+
+pub const BONES: usize = 40
+
+// One form per distinct body. Coats, ages and packs vary within a form.
+pub const STAG: i32 = 1
+
+pub const HIND: i32 = 2
+
+pub const CALF: i32 = 3
+
+pub const WOLF: i32 = 4
+
+pub const BOAR: i32 = 5
+
+pub const BEAR: i32 = 6
+
+pub const FOX: i32 = 7
+
+pub const HARE: i32 = 8
+
+pub const SPIDER: i32 = 9
+
+pub const FORMS: usize = 10
+
+// The spine and head.
+pub const PELVIS: usize = 0
+
+pub const LOIN: usize = 1
+
+pub const CHEST: usize = 2
+
+pub const NECK: usize = 3
+
+pub const NAPE: usize = 4
+
+pub const POLL: usize = 5
+
+pub const HEAD: usize = 6
+
+pub const JAW: usize = 7
+
+pub const EAR_L: usize = 8
+
+pub const EAR_R: usize = 9
+
+/// Four links from the root of the tail to its tip.
+pub const TAIL: usize = 10
+
+/// Five bones per leg in the order fore left, fore right, hind left, hind
+/// right: girdle, upper, lower, cannon and foot. In front they are the
+/// shoulder blade, humerus, radius, metacarpus and digits. Behind they are
+/// the haunch, femur, tibia, metatarsus and digits.
+pub const LIMBS: usize = 14
+
+pub const GIRDLE: usize = 0
+
+pub const UPPER: usize = 1
+
+pub const LOWER: usize = 2
+
+pub const CANNON: usize = 3
+
+pub const FOOT: usize = 4
+
+pub const EYE_L: usize = 34
+
+pub const EYE_R: usize = 35
+
+/// Upper lids. They turn about the line through the corners of the eye to
+/// close.
+pub const LID_L: usize = 36
+
+pub const LID_R: usize = 37
+
+/// Soft tissue that lags behind the skeleton.
+pub const BELLY: usize = 38
+
+pub const THROAT: usize = 39
+
+// A spider has two body segments, eight legs of four links, fangs and palps.
+pub const PROSOMA: usize = 0
+
+pub const ABDOMEN: usize = 1
+
+/// Legs alternate left and right from front to back. Four links each.
+pub const LEGS: usize = 2
+
+pub const FANG_L: usize = 34
+
+pub const FANG_R: usize = 35
+
+pub const PALP_L: usize = 36
+
+pub const PALP_R: usize = 37
+
+/// A capsule fixed to a bone. Weapons strike these, so a spear stops where
+/// the hide appears to be.
+@copy
+pub struct Zone {
+    pub bone: usize,
+    pub a: vec3,
+    pub b: vec3,
+    pub radius: f32,
+    /// How grave a wound here is: 1 is ordinary flesh.
+    pub vital: f32,
+}
+
+pub struct Plan {
+    /// Where each bone pivots in the rest pose.
+    pub joint: [vec3; 40],
+    pub parent: [i32; 40],
+    /// Contact point beneath each foot in the rest pose, and how far ahead of
+    /// it the toes reach.
+    pub sole: [vec3; 4],
+    pub tip: f32,
+    /// Tip of the nose and centre of the mouth.
+    pub nose: vec3,
+    /// Where the right eye looks at rest, and how far its inner corner dips,
+    /// in radians. `slit` gives the axes of both eyes from them.
+    pub gaze: vec3,
+    pub slant: f32,
+    /// Comfortable speeds in metres per second.
+    pub walk: f32,
+    pub trot: f32,
+    pub gallop: f32,
+    /// Height at the withers, half the body length and half its width.
+    pub height: f32,
+    pub reach: f32,
+    pub girth: f32,
+    pub zones: [Zone; 10],
+    pub zone_count: usize,
+}
+
+pub fn blank() -> Plan {
+    let empty = Zone { bone: 0usize, a: vec3(0.0), b: vec3(0.0), radius: 0.0, vital: 1.0 }
+    Plan {
+        joint: [vec3(0.0); 40],
+        parent: [-1; 40],
+        sole: [vec3(0.0); 4],
+        tip: 0.0,
+        nose: vec3(0.0),
+        gaze: vec3(1.0, 0.0, 1.0),
+        slant: 0.0,
+        walk: 1.0,
+        trot: 3.0,
+        gallop: 8.0,
+        height: 1.0,
+        reach: 0.7,
+        girth: 0.25,
+        zones: [empty; 10],
+        zone_count: 0usize,
+    }
+}
+
+/// Parents of the four-legged skeleton.
+pub fn quadruped(mut p: Plan) {
+    let spine = [-1, 0, 1, 2, 3, 4, 5, 6, 6, 6, 0, 10, 11, 12]
+    for i in 0usize..14usize {
+        p.parent[i] = spine[i]
+    }
+    for leg in 0usize..4usize {
+        let base = LIMBS + leg * 5usize
+        p.parent[base] = if leg < 2usize {
+            CHEST.to_i32()
+        } else {
+            PELVIS.to_i32()
+        }
+        for k in 1usize..5usize {
+            p.parent[base + k] = (base + k - 1usize).to_i32()
+        }
+    }
+    for i in EYE_L..BELLY {
+        p.parent[i] = HEAD.to_i32()
+    }
+    p.parent[BELLY] = LOIN.to_i32()
+    p.parent[THROAT] = NAPE.to_i32()
+}
+
+/// Place a pair of limbs from the joints of the right one. `last` is the
+/// point of contact with the ground.
+pub fn pair(mut p: Plan, fore: bool, joints: [vec3], last: vec3) {
+    let first = if fore {
+        0usize
+    } else {
+        2usize
+    }
+    let flip = vec3(1.0, 1.0, -1.0)
+    for k in 0usize..5usize {
+        p.joint[LIMBS + first * 5usize + k] = joints[k] * flip
+        p.joint[LIMBS + (first + 1usize) * 5usize + k] = joints[k]
+    }
+    p.sole[first] = last * flip
+    p.sole[first + 1usize] = last
+}
+
+/// Eyes with their lids, and ears, from the right side of the head.
+pub fn face(mut p: Plan, eye: vec3, gaze: vec3, slant: f32, ear: vec3) {
+    let flip = vec3(1.0, 1.0, -1.0)
+    p.gaze = gaze
+    p.slant = slant
+    p.joint[EYE_L] = eye * flip
+    p.joint[EYE_R] = eye
+    p.joint[LID_L] = eye * flip
+    p.joint[LID_R] = eye
+    p.joint[EAR_L] = ear * flip
+    p.joint[EAR_R] = ear
+}
+
+/// Axes of the opening between the lids of either eye: along it to the inner
+/// corner, and up across it.
+pub fn slit(gaze: vec3, slant: f32) -> (vec3, vec3) {
+    let look = gaze.normalize()
+    let side = sign(look.z)
+    let level = cross(vec3(0.0, side, 0.0), look).normalize()
+    let plumb = cross(look, level) * side
+    (level * slant.cos() - plumb * slant.sin(), plumb * slant.cos() + level * slant.sin())
+}
+
+pub fn tail(mut p: Plan, root: vec3, link: vec3) {
+    for i in 0usize..4usize {
+        p.joint[TAIL + i] = root + link * i.to_f32()
+    }
+}
+
+pub fn zone(mut p: Plan, bone: usize, a: vec3, b: vec3, radius: f32, vital: f32) {
+    p.zones[p.zone_count] = Zone { bone, a, b, radius, vital }
+    p.zone_count += 1usize
+}
+
+pub fn plan(form: i32) -> Plan {
+    match form {
+        STAG | HIND | CALF => deer.deer(form),
+        WOLF => wolf.wolf(),
+        BOAR => boar.boar(),
+        BEAR => bear.bear(),
+        FOX => fox.fox(),
+        HARE => hare.hare(),
+        SPIDER => spider.spider(),
+        _ => blank(),
+    }
+}
+
+test "every form stands on the ground with its joints in order" {
+    for form in 1..10 {
+        let p = plan(form)
+        assert p.height > 0.1
+        assert p.zone_count > 1usize
+        for i in 0usize..BONES {
+            let up = p.parent[i]
+            assert up < i.to_i32() || i >= LIMBS
+            assert p.joint[i].y >= 0.0
+        }
+        if form != SPIDER {
+            for leg in 0usize..4usize {
+                assert abs(p.sole[leg].y) < 0.001
+                let foot = p.joint[LIMBS + leg * 5usize + FOOT]
+                assert foot.y < 0.2 * p.height
+                assert (foot.z > 0.0) == (leg % 2usize == 1usize)
+            }
+        }
+    }
+}

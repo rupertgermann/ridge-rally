@@ -1,0 +1,528 @@
+//! Fixed-size local grids preserve precision at long distances. Both the
+//! horizon and the next playable grid sample the same world coordinates.
+
+use sandbox.{
+    Tree,
+    Game,
+    Input,
+    Posture,
+    ground,
+    climate,
+    arrive,
+    posture,
+    resume,
+    start,
+    tick,
+    view,
+    fresh,
+    idle,
+    EYE,
+}
+
+use sandbox.volume.{opening, excavate}
+
+use crate.valley.{height, hash, field, ramp, establish_forest}
+
+pub const LAKE: i32 = 2114
+
+pub const BELOW: i32 = 4227
+
+pub const VEIL: i32 = 4228
+
+// The original 65 by 65 map keeps its numeric storage keys. All other
+// surface regions are addressed by their full signed coordinate pair.
+@copy
+pub struct Region {
+    pub x: i32,
+    pub z: i32,
+    pub realm: i32,
+}
+
+pub fn current(g: Game) -> Region {
+    Region { x: g.region_x, z: g.region_z, realm: g.realm }
+}
+
+pub fn legacy(id: i32) -> Region {
+    if id < 2 || id > VEIL {
+        return Region { x: 0, z: 0, realm: -1 }
+    }
+    if id >= BELOW {
+        return Region { x: 0, z: 0, realm: id - BELOW + 1 }
+    }
+    let u = id - 2
+    Region { x: u % 65 - 32, z: u / 65 - 32, realm: 0 }
+}
+
+pub fn address(r: Region) -> i32 {
+    if r.realm < 0 {
+        return 0
+    }
+    if r.realm > 0 {
+        return BELOW + r.realm - 1
+    }
+    if r.x < -32 || r.x > 32 || r.z < -32 || r.z > 32 {
+        return -1
+    }
+    LAKE + r.x + r.z * 65
+}
+
+// Each half of a coordinate fits exactly in the binary32 save and host
+// buffers. Keep the high word signed so no unsigned conversion can overflow.
+pub fn encode(r: Region, mut words: [f32]) {
+    words[0] = (r.x & 65535).to_f32()
+    words[1] = (r.x >> 16u32).to_f32()
+    words[2] = (r.z & 65535).to_f32()
+    words[3] = (r.z >> 16u32).to_f32()
+}
+
+pub fn decode(words: [f32], realm: f32) -> Region {
+    if !(realm >= 0.0 && realm <= 2.0 && realm == floor(realm)) {
+        return legacy(0)
+    }
+    for i in 0usize..4usize {
+        let low = if i % 2usize == 0usize {
+            0.0
+        } else {
+            -32768.0
+        }
+        let v = words[i]
+        if !(v >= low && v <= low + 65535.0 && v == floor(v)) || realm != 0.0 && v != 0.0 {
+            return legacy(0)
+        }
+    }
+    let x = words[0].trunc_i32() + words[1].trunc_i32() * 65536
+    let z = words[2].trunc_i32() + words[3].trunc_i32() * 65536
+    Region { x, z, realm: realm.trunc_i32() }
+}
+
+// The climate harmonics all have a common 20,000π metre period. Reduce
+// only the ecological sample origin, keeping distant forests out of the
+// specially sculpted lake biome and retaining sub-centimetre precision.
+fn climate_origin(index: i32) -> f32 {
+    if index >= -32 && index <= 32 {
+        return index.to_f32() * 384.0
+    }
+    let metres = index.to_f64() * 384.0f64
+    let period = 62831.85307179586f64
+    let turns = (metres / period).trunc_i32()
+    let reduced = (metres - turns.to_f64() * period).to_f32()
+    if abs(reduced) < 1800.0 {
+        return reduced + 62831.853
+    }
+    reduced
+}
+
+pub fn locate(mut g: Game, r: Region) {
+    g.realm = r.realm
+    g.region_x = r.x
+    g.region_z = r.z
+    g.offset = vec2(climate_origin(r.x), climate_origin(r.z))
+}
+
+pub fn crossing(g: Game) -> Region {
+    if g.realm != 0 {
+        return legacy(0)
+    }
+    let mut r = current(g)
+    if abs(g.eye.x) > 191.60 {
+        r.x = r.x.wrapping_add(if g.eye.x > 0.0 {
+            1
+        } else {
+            -1
+        })
+    } else if abs(g.eye.z) > 191.60 {
+        r.z = r.z.wrapping_add(if g.eye.z > 0.0 {
+            1
+        } else {
+            -1
+        })
+    } else {
+        return legacy(0)
+    }
+    r
+}
+
+// Subtract the integer origins before converting the one-region delta to
+// metres. An underground crossing should stay in the adjoining corridor.
+pub fn land(mut g: Game, h: [f32], origin: Region, from: Posture, underground: bool) {
+    let delta = vec2(origin.x.wrapping_sub(g.region_x).to_f32(), origin.z.wrapping_sub(g.region_z).to_f32())
+    let p = from.eye.xz + delta * 384.0
+    let x = clamp(p.x, -191.0, 191.0)
+    let z = clamp(p.y, -191.0, 191.0)
+    arrive(mut g, h, vec2(x, z))
+    let mut y = max(from.eye.y, if from.swimming {
+        // Both sides share the water, and only the bed can be in the way.
+        ground(h, x, z) + 0.5
+    } else {
+        g.eye.y
+    })
+    if underground {
+        let center = vec3(x, from.eye.y - 0.78, z)
+        let mut gap = opening(g.cuts, h, center)
+        // A tunnel dug through a border opens onto fresh rock at the
+        // other side. Extend it one stroke, without awarding materials.
+        if gap.x > center.y || gap.y < center.y || gap.y - gap.x < 1.8 {
+            if excavate(mut g.cuts, h, center) {
+                gap = opening(g.cuts, h, center)
+            }
+        }
+        if gap.y - gap.x >= 1.8 {
+            y = clamp(from.eye.y, gap.x + EYE, gap.y - 0.12)
+        }
+    }
+    resume(mut g, Posture { eye: vec3(x, y, z), ..from })
+}
+
+pub fn scout(g: Game, trailhead: Region) -> Region {
+    if g.realm != 0 || g.region_x == 0 && g.region_z == 0 {
+        return trailhead
+    }
+    // An odd stride visits fresh territory on each successive expedition.
+    Region { x: g.region_x.wrapping_add(53), z: g.region_z.wrapping_sub(31), realm: 0 }
+}
+
+fn bits(i: i32) -> u32 {
+    (i & 65535).to_u32() | (i >> 16u32 & 65535).to_u32() << 16u32
+}
+
+fn lattice(x: u32, z: u32) -> u32 {
+    let a = x.wrapping_mul(0x9e3779b9u32)
+    (a << 15u32 | a >> 17u32) ^ z.wrapping_mul(0x85ebca6bu32)
+}
+
+pub fn seed(g: Game) -> u32 {
+    let id = address(current(g))
+    if id > 0 {
+        return id.to_u32()
+    }
+    lattice(bits(g.region_x), bits(g.region_z))
+}
+
+fn ridges(p: vec2) -> f32 {
+    let mut v = p * 0.006
+    let mut relief = 0.0
+    let mut amplitude = 0.49
+    for i in 0usize..6usize {
+        let crest = 1.0 - abs(field(v) * 2.0 - 1.0)
+        relief += amplitude * crest * crest
+        v = vec2(v.x * 1.76 - v.y * 1.133, v.x * 1.133 + v.y * 1.76) + vec2(83.73)
+        amplitude *= 0.53
+    }
+    relief
+}
+
+// A drowned caldera. Eroded rock needles rise through its broken rim.
+fn islands(p: vec2) -> f32 {
+    let shore = field(p * 0.048) + 0.27 * field(p * 0.151)
+    let noise = field(p * 0.012 + vec2(30.1, 12.7))
+    let r = (p + vec2(0.0, 76.0)).len()
+    let wall = ramp(42.0, 78.0, r + shore * 17.0) * ramp(146.0, 104.0, r)
+    let cliffs = ramp(0.45, 0.72, noise + 0.21 * (shore - 0.56))
+    let y = -8.0 + 7.4 * shore + wall * cliffs * (24.0 + 83.0 * noise) + ramp(0.31, 0.68, noise) * 10.0
+    let spires = max(0.0, 1.0 - abs(r - 30.0) * 0.087 + (shore - 0.55) * 0.44)
+    let tower = 48.0 * spires * ramp(0.34, 0.78, noise)
+    let open = ramp(0.87, 0.38, abs(p.x) / (28.0 + abs(p.y) * 0.49)) * ramp(-154.0, -112.0, p.y)
+    let coast = mix(y + tower, -3.0 + shore * 2.3, open)
+    let shelf = 14.3 + p.y * 0.32 + shore * 1.4
+    let terrace = ramp(42.0, 11.0, (p * vec2(0.58, 1.0)).len())
+    let base = mix(coast, shelf, terrace)
+    base + ramp(146.0, 400.0, p.len()) * (191.0 * ridges(p) + 34.0)
+}
+
+fn original(p: vec2) -> f32 {
+    let distance = p.len()
+    if distance < 790.0 {
+        return height(p)
+    }
+    let q = p + (vec2(field(p * 0.0037), field(p * 0.0042 + vec2(80.0))) - vec2(0.5)) * 94.0
+    let t = field(q * 0.0018 + vec2(77.3, 56.2))
+    let low = field(q * 0.0039)
+    let uplift = ramp(0.35, 0.87, t)
+    let ridge = ridges(q)
+    let river = abs(field(q * 0.00268 + vec2(413.7)) - 0.5)
+    let valley = ramp(0.011, 0.077, river)
+    let hill = -3.8 + 29.0 * low + 9.2 * ridge + 3.1 * field(p * 0.09)
+    let mountain = uplift * (74.0 + 136.0 * ridges(q * 0.49))
+    let bed = mix(-4.5, hill, valley) + mountain * (0.54 + 0.46 * valley)
+    let floor = bed - 18.0 * ramp(0.31, 0.1, t) + 0.3 * field(p * 0.52)
+    if distance > 1180.0 {
+        return floor
+    }
+    mix(height(p), floor, ramp(790.0, 1180.0, distance))
+}
+
+// Noise is evaluated in a local frame. Only integer lattice coordinates
+// travel across the world. The low bits of both axes feed every octave.
+fn sample(x: u32, z: u32, p: vec2, salt: u32) -> f32 {
+    let i = p.x.floor()
+    let j = p.y.floor()
+    let a = x.wrapping_add(bits(i.trunc_i32()))
+    let b = z.wrapping_add(bits(j.trunc_i32()))
+    let c = a.wrapping_add(1u32)
+    let d = b.wrapping_add(1u32)
+    let u = ramp(0.0, 1.0, p.x - i)
+    let v = ramp(0.0, 1.0, p.y - j)
+    let north = mix(hash(lattice(a, b) ^ salt), hash(lattice(c, b) ^ salt), u)
+    let south = mix(hash(lattice(a, d) ^ salt), hash(lattice(c, d) ^ salt), u)
+    mix(north, south, v)
+}
+
+fn spurs(x: u32, z: u32, p: vec2) -> f32 {
+    let mut a = x
+    let mut b = z
+    let mut q = p
+    let mut strength = 0.51
+    let mut relief = 0.0
+    for i in 0usize..6usize {
+        let ridge = 1.0 - abs(sample(a, b, q, 4907u32 + i.to_u32()) * 2.0 - 1.0)
+        relief += ridge * ridge * strength
+        // Rotate and scale the lattice and the local point together.
+        let next = a.wrapping_mul(2u32).wrapping_sub(b)
+        b = b.wrapping_mul(2u32).wrapping_add(a)
+        a = next
+        q = vec2(q.x * 2.0 - q.y, q.y * 2.0 + q.x) + vec2(0.47, 0.18)
+        strength *= 0.51
+    }
+    relief
+}
+
+fn backcountry(r: Region, p: vec2) -> f32 {
+    // Canonicalise the shared border vertices, even for the outer mesh
+    // which samples up to four regions beyond the active cell.
+    let dx = (p.x / 384.0).floor()
+    let dz = (p.y / 384.0).floor()
+    let ix = r.x.wrapping_add(dx.trunc_i32())
+    let iz = r.z.wrapping_add(dz.trunc_i32())
+    let x = bits(ix)
+    let z = bits(iz)
+    let local = (p - vec2(dx, dz) * 384.0) / 384.0
+    let a = x.wrapping_mul(2u32)
+    let b = z.wrapping_mul(2u32)
+    let warp = vec2(sample(a, b, local * 2.0, 91u32), sample(a, b, local * 2.0, 1709u32))
+    let q = local + (warp - vec2(0.5)) * 0.224
+    let coarse = (q + vec2((x & 1u32).to_f32(), (z & 1u32).to_f32())) * 0.5
+    let t = sample(bits(ix >> 1u32), bits(iz >> 1u32), coarse, 739u32)
+    let low = sample(a, b, q * 2.0, 317u32)
+    let valley = ramp(0.011, 0.077, abs(sample(x, z, q, 4217u32) - 0.5))
+    let gravel = sample(x.wrapping_mul(37u32), z.wrapping_mul(37u32), local * 37.0, 4051u32)
+    let hill = -3.8 + 29.0 * low + 9.2 * spurs(a, b, q * 2.0) + 3.1 * gravel
+    let uplift = ramp(0.35, 0.87, t)
+    let mountain = uplift * (74.0 + 136.0 * spurs(x, z, q))
+    let bed = mix(-4.5, hill, valley) + mountain * (0.54 + 0.46 * valley)
+    bed - 18.0 * ramp(0.31, 0.1, t) + 0.3 * sample(x.wrapping_mul(199u32), z.wrapping_mul(199u32), local * 199.0, 887u32)
+}
+
+pub fn elevation(r: Region, p: vec2) -> f32 {
+    if r.realm == 2 {
+        return islands(p)
+    }
+    if r.x >= -37 && r.x <= 37 && r.z >= -37 && r.z <= 37 {
+        let world = p + vec2(r.x.to_f32(), r.z.to_f32()) * 384.0
+        let distance = max(abs(world.x), abs(world.y))
+        if distance <= 12480.0 {
+            return original(world)
+        }
+        if distance < 12864.0 {
+            return mix(original(world), backcountry(r, p), ramp(12480.0, 12864.0, distance))
+        }
+    }
+    backcountry(r, p)
+}
+
+pub fn fill(g: Game, mut h: [f32], mut trees: [Tree]) -> usize {
+    let r = current(g)
+    for i in 0usize..h.len() {
+        let p = vec2((i % 385usize).to_f32(), (i / 385usize).to_f32()) - vec2(192.0)
+        h[i] = elevation(r, p)
+    }
+    let mut n = 0usize
+    let base = seed(g).wrapping_mul(74233u32) & 2147483647u32
+    for i in 0usize..6400usize {
+        let seed = i.to_u32() * 11u32 + base
+        let x = ((i % 80usize).to_f32() + hash(seed)) * 4.74 - 189.6
+        let z = ((i / 80usize).to_f32() + hash(seed + 1u32)) * 4.74 - 189.6
+        let local = vec2(x, z)
+        let p = local + g.offset
+        let y = ground(h, x, z)
+        if g.realm == 2 && z < 0.0 && z > -43.0 && abs(x) < 8.0 + abs(z) * 0.49 {
+            continue
+        }
+        let wet = field(p * 0.015 + vec2(79.0))
+        let c = climate(p)
+        let growth = ramp(137.0, 48.0, y) * (1.0 - 0.79 * max(0.0, -c.x * c.y) * max(0.0, c.x))
+        if local.len_sq() < 65.0 || y < 0.25 || hash(seed + 3u32) > growth * (0.13 + 0.87 * wet) {
+            continue
+        }
+        trees[n] = Tree {
+            x,
+            z,
+            height: (5.1 + hash(seed + 4u32) * 12.4) * (0.42 + growth * 0.58),
+            cut: false,
+        }
+        n += 1usize
+        if n == trees.len() {
+            break
+        }
+    }
+    establish_forest(h, mut trees[0usize..n])
+    n
+}
+
+pub fn title(g: Game) -> str {
+    if g.realm == 1 {
+        return "Deepvault"
+    }
+    if g.realm == 2 {
+        return "The Veil"
+    }
+    if g.offset == vec2(0.0) {
+        return "Lakeshore"
+    }
+    "Backcountry"
+}
+
+// Prefer a dry, gently graded promontory with a clear view down-valley.
+// Search the actual terrain, including the player's earthworks and trees.
+pub fn lookout(mut g: Game, h: [f32], trees: [Tree]) {
+    let mut best = -10000.0
+    let mut landing = vec2(0.0)
+    let mut yaw = 0.0
+    for k in 0usize..625usize {
+        let p = vec2((k % 25usize).to_f32() - 12.0, (k / 25usize).to_f32() - 12.0) * 5.0
+        let y = ground(h, p.x, p.y)
+        if y < 0.21 {
+            continue
+        }
+        let dx = abs(ground(h, p.x + 1.0, p.y) - ground(h, p.x - 1.0, p.y))
+        let dz = abs(ground(h, p.x, p.y + 1.0) - ground(h, p.x, p.y - 1.0))
+        if dx + dz > 1.5 {
+            continue
+        }
+        for j in 0usize..8usize {
+            let angle = (j.to_f32() - 4.0) * 0.785398
+            let d = vec2(angle.sin(), -angle.cos())
+            let a = p + d * 7.0
+            let b = p + d * 20.0
+            let v = p + d * 66.0
+            let near = y - ground(h, a.x, a.y)
+            let middle = y - ground(h, b.x, b.y)
+            if near < 0.0 || middle < 0.0 {
+                continue
+            }
+            let score = min(26.0, y - ground(h, v.x, v.y)) + min(middle, 10.0) + min(near, 4.0) - (dx + dz) * 5.0 - p.len() * 0.065
+            if score <= best {
+                continue
+            }
+            let mut clear = true
+            for i in 0usize..trees.len() {
+                let t = trees[i]
+                let q = vec2(t.x, t.z) - p
+                if t.cut || q.len_sq() > 289.0 {
+                    continue
+                }
+                if q.len_sq() < 4.0 || dot(q, d) > q.len() * 0.83 {
+                    clear = false
+                    break
+                }
+            }
+            if clear {
+                best = score
+                landing = p
+                yaw = angle
+            }
+        }
+    }
+    arrive(mut g, h, landing)
+    g.yaw = yaw
+    g.pitch = -0.159
+}
+
+test "all original saves keep their storage keys" {
+    for i in 2usize..4229usize {
+        assert address(legacy(i.to_i32())) == i.to_i32()
+    }
+    let r = Region { x: -33, z: 0, realm: 0 }
+    assert address(r) == -1
+    assert elevation(r, vec2(192.0, 30.0)) == original(vec2(-12480.0, 30.0))
+}
+
+test "coordinate words round trip at the limits and reject corrupt addresses" {
+    let edge = Region { x: -2147483647 - 1, z: 2147483647, realm: 0 }
+    let mut data = [0.0; 4]
+    encode(edge, mut data)
+    let r = decode(data, 0.0)
+    assert r.x == edge.x && r.z == edge.z
+    assert decode(data, 2.0).realm < 0
+    data[3] = 32768.0
+    assert decode(data, 0.0).realm < 0
+    data[3] = 12.5
+    assert decode(data, 0.0).realm < 0
+}
+
+test "distant surface, horizon and adjacent regions share the same lattice" {
+    let far = Region { x: 2000000045, z: -1900000031, realm: 0 }
+    let east = Region { x: far.x + 1, z: far.z, realm: 0 }
+    let north = Region { x: far.x, z: far.z - 1, realm: 0 }
+    let other = Region { x: far.x + 65536, z: far.z, realm: 0 }
+    for i in 0usize..385usize {
+        let q = i.to_f32() - 192.0
+        assert elevation(far, vec2(192.0, q)) == elevation(east, vec2(-192.0, q))
+        assert elevation(far, vec2(q, -192.0)) == elevation(north, vec2(q, 192.0))
+        assert elevation(far, vec2(q + 384.0, q)) == elevation(east, vec2(q, q))
+    }
+    let y = elevation(far, vec2(0.0))
+    assert y != elevation(east, vec2(0.0))
+    assert y != elevation(other, vec2(0.0))
+    assert y != elevation(far, vec2(1.0, 0.0))
+}
+
+test "a border breaks neither a glide, a dive, a crouch nor a fall" {
+    let mut g = fresh()
+    let mut trees = [Tree { x: 0.0, z: 0.0, height: 0.0, cut: true }; 1]
+    for i in 0usize..4usize {
+        let mut h = [if i == 1usize {
+            -9.0
+        } else {
+            2.0
+        }; 148225]
+        g.region_x = 0
+        start(mut g, h)
+        arrive(mut g, h, vec2(180.0, 7.0))
+        g.stock[21] = 1
+        g.yaw = 1.5707964
+        if i == 1usize {
+            g.eye.y = -3.0
+        } else if i != 2usize {
+            g.eye.y = 14.0
+            g.grounded = false
+        }
+        let keys = Input { forward: 1.0, jump: i == 0usize, down: i == 2usize, ..idle() }
+        // The glider falls before the wing opens. The diver goes down for a
+        // moment and swims on at that depth.
+        for j in 0usize..24usize {
+            tick(mut g, mut h, mut trees, Input {
+                jump: keys.jump && j > 11usize,
+                down: i == 1usize || keys.down,
+                ..keys,
+            }, 1.0 / 60.0)
+        }
+        g.eye.x = 191.62
+        let before = view(g)
+        let way = posture(g)
+        g.region_x = 1
+        land(mut g, h, Region { x: 0, z: 0, realm: 0 }, way, false)
+        assert g.eye.x == -191.0 && g.eye.z == before.z
+        assert abs(view(g).y - before.y) < 0.001 && g.yaw == way.yaw
+        assert g.gliding == (i == 0usize) && g.swimming == (i == 1usize) && g.sneaking == (i == 2usize)
+        let speed = g.velocity
+        let mut last = view(g)
+        for j in 0usize..20usize {
+            tick(mut g, mut h, mut trees, keys, 1.0 / 60.0)
+            let head = view(g)
+            // Nothing lifts anyone, and all but the diver sink no slower.
+            assert head.y <= last.y + 0.002 && head.x > last.x
+            last = head
+        }
+        assert i == 1usize || g.velocity.y <= speed.y + 0.01
+    }
+}

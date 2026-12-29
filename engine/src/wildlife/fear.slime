@@ -1,0 +1,212 @@
+//! From a raised head to a headlong run. Every stage can be read from the
+//! outside, and backing off in time calms an animal down again.
+
+use anatomy.{HARE}
+
+use motion.{STAND, WATCH, REST, SLEEP, FLINCH}
+
+use sandbox.{Game, ground}
+
+use crate.wildlife.being.{
+    Wild,
+    Mode,
+    PLAYER,
+    alive,
+    young,
+    body,
+    enter,
+    halt,
+    keep,
+    send,
+    whereabouts,
+}
+
+use crate.wildlife.compass.{between, roll, spun, unit}
+
+use crate.wildlife.gait.{top_speed, tread}
+
+use crate.wildlife.senses.{WARY, UNEASY, SURE, alarm, distance_kept}
+
+use crate.wildlife.terrain.{CORNER, Tread, escape}
+
+use crate.wildlife.voice.{caution}
+
+fn gap_to_threat(w: Wild, i: usize) -> vec2 {
+    let a = w.animals[i]
+    whereabouts(w, a.threat).xz - a.p.xz
+}
+
+/// Go through the stages of alarm. Returns whether the animal is too worried
+/// to go about its day.
+pub fn react(mut w: Wild, g: Game, h: [f32], i: usize, arrived: bool, dt: f32) -> bool {
+    let a = w.animals[i]
+    match a.mode {
+        Mode.Calm => {
+            if a.fright < WARY || a.act == SLEEP && a.fright < UNEASY {
+                return false
+            }
+            if a.fright >= SURE {
+                bolt(mut w, g, h, i)
+            } else {
+                freeze(mut w, i)
+            }
+        },
+        Mode.Alert => {
+            if arrived || a.lost {
+                halt(mut w.animals[i])
+            }
+            w.animals[i].face = unit(gap_to_threat(w, i), a.dir)
+            if a.fright >= SURE {
+                bolt(mut w, g, h, i)
+            } else if a.fright > UNEASY && a.since > if a.form == HARE {
+                15.0
+            } else {
+                0.7
+            } {
+                shy(mut w, g, h, i)
+            } else if a.fright < WARY * 0.8 && a.since > 2.4 || a.fright < UNEASY && a.since > 9.0 {
+                // Whatever it was, it has had a good look by now.
+                enter(mut w.animals[i], Mode.Calm)
+                w.animals[i].wont = min(1.0, a.wont + 0.45)
+                w.animals[i].used = a.fright
+                w.animals[i].fright = 0.0
+                w.animals[i].until = 0.0
+                return false
+            }
+        },
+        Mode.Nervous => {
+            if a.fright >= SURE {
+                bolt(mut w, g, h, i)
+                return true
+            }
+            if a.pace > 0.0 {
+                if arrived || a.lost {
+                    halt(mut w.animals[i])
+                    keep(mut w.animals[i], WATCH)
+                }
+                return true
+            }
+            w.animals[i].face = unit(gap_to_threat(w, i), a.dir)
+            if a.since > 5.0 {
+                if a.fright > UNEASY {
+                    shy(mut w, g, h, i)
+                } else {
+                    freeze(mut w, i)
+                }
+            }
+        },
+        Mode.Flight => flee(mut w, g, h, i, dt),
+        _ => {},
+    }
+    true
+}
+
+fn freeze(mut w: Wild, i: usize) {
+    halt(mut w.animals[i])
+    enter(mut w.animals[i], Mode.Alert)
+    // A hare presses itself to the ground and trusts its coat.
+    let act = if w.animals[i].form == HARE {
+        REST
+    } else {
+        WATCH
+    }
+    keep(mut w.animals[i], act)
+}
+
+// Whoever is cornered at a shore takes to the water.
+fn way_out(w: Wild, g: Game, h: [f32], i: usize, away: vec2) -> vec3 {
+    let a = w.animals[i]
+    let t = tread(a)
+    let lean = w.bands[a.band].escape
+    let line = escape(w.land, g, h, t, a.p, away, a.dir, lean)
+    if line.z > CORNER {
+        line
+    } else {
+        escape(w.land, g, h, Tread { swims: true, ..t }, a.p, away, a.dir, lean)
+    }
+}
+
+// Warn the others and move off a little, still facing the trouble at the end.
+fn shy(mut w: Wild, g: Game, h: [f32], i: usize) {
+    let a = w.animals[i]
+    let away = unit(-gap_to_threat(w, i), a.dir)
+    let line = way_out(w, g, h, i, away)
+    let mut luck = a.luck
+    let far = min(line.z, between(mut luck, 9.0, 17.0))
+    enter(mut w.animals[i], Mode.Nervous)
+    w.animals[i].wont = min(1.0, a.wont + 0.15)
+    w.animals[i].luck = luck
+    let trot = body(w, i).trot
+    send(mut w.animals[i], a.p.xz + line.xy * far, trot, 1.0, WATCH, 0.0)
+    if !young(a) && caution(mut w, i) {
+        alarm(mut w, i)
+    }
+}
+
+fn bolt(mut w: Wild, g: Game, h: [f32], i: usize) {
+    let a = w.animals[i]
+    enter(mut w.animals[i], Mode.Flight)
+    w.animals[i].pace = 0.0
+    if a.act != FLINCH {
+        keep(mut w.animals[i], STAND)
+    }
+    caution(mut w, i)
+    alarm(mut w, i)
+    flee(mut w, g, h, i, 0.0)
+}
+
+/// How far an animal runs before it dares to look back.
+fn safe(w: Wild, i: usize) -> f32 {
+    let a = w.animals[i]
+    if a.threat == PLAYER {
+        24.0 + 1.5 * distance_kept(a, w.you)
+    } else {
+        52.0
+    }
+}
+
+fn flee(mut w: Wild, g: Game, h: [f32], i: usize, dt: f32) {
+    let a = w.animals[i]
+    let b = a.band
+    let gap = gap_to_threat(w, i)
+    let far = gap.len()
+    if a.since > 3.0 && (far > safe(w, i) || a.fright < UNEASY) || !(a.threat == PLAYER || alive(w.animals[a.threat.to_usize()])) {
+        w.animals[i].fright = min(a.fright, 0.55)
+        w.bands[b].until = 0.0
+        w.bands[b].escape = vec2(0.0)
+        freeze(mut w, i)
+        return
+    }
+    w.animals[i].rest -= dt
+    let there = (a.goal - a.p.xz).len() < 3.0
+    if a.pace > 0.0 && a.rest > 0.0 && !there && !a.lost {
+        w.animals[i].pace = top_speed(a, body(w, i))
+        return
+    }
+    let mut luck = a.luck
+    let away = unit(-gap, a.dir)
+    let line = way_out(w, g, h, i, away)
+    let mut dir = line.xy
+    // A hare throws itself from side to side once something is close behind.
+    let jinks = a.form == HARE && far < 9.0
+    if jinks {
+        dir = spun(dir, if roll(mut luck) < 0.5 {
+            -0.85
+        } else {
+            0.85
+        })
+    }
+    let pace = top_speed(a, body(w, i))
+    let goal = a.p.xz + dir * max(6.0, line.z)
+    send(mut w.animals[i], goal, pace, -6.0, STAND, 0.0)
+    // Open ground needs no route, a way through the water does.
+    w.animals[i].plan = ground(h, goal.x, goal.y) < -tread(a).wade
+    w.animals[i].glance = 0.0
+    w.animals[i].rest = if jinks {
+        between(mut luck, 0.35, 0.7)
+    } else {
+        between(mut luck, 0.9, 1.5)
+    }
+    w.animals[i].luck = luck
+    w.bands[b].escape = line.xy
+}

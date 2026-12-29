@@ -1,0 +1,375 @@
+//! Canvas commands are measured in CSS pixels. The first word is the write head.
+
+pub const WHITE: i32 = 0xfffcf0
+
+pub const GOLD: i32 = 0xffda91
+
+pub const INK: i32 = 0x101917
+
+pub fn reserve(mut q: [f32], id: i32, n: usize) -> usize {
+    let i = q[0].trunc_i32().to_usize()
+    q[i] = id.to_f32()
+    q[0] += (n + 1usize).to_f32()
+    i + 1usize
+}
+
+pub fn color(mut q: [f32], i: usize, rgb: i32, a: f32) {
+    q[i] = rgb.to_f32()
+    q[i + 1usize] = a
+}
+
+fn coord(mut q: [f32], i: usize, x: f32, y: f32, w: f32, h: f32) {
+    q[i] = x
+    q[i + 1usize] = y
+    q[i + 2usize] = w
+    q[i + 3usize] = h
+}
+
+pub fn rect(mut q: [f32], x: f32, y: f32, w: f32, h: f32, r: f32, c: i32, a: f32, stroke: f32) {
+    let i = reserve(mut q, 1, 8usize)
+    color(mut q, i, c, a)
+    coord(mut q, i + 2usize, x, y, w, h)
+    q[i + 6usize] = r
+    q[i + 7usize] = stroke
+}
+
+pub fn line(mut q: [f32], x: f32, y: f32, u: f32, v: f32, w: f32, c: i32, a: f32) {
+    let i = reserve(mut q, 2, 7usize)
+    color(mut q, i, c, a)
+    coord(mut q, i + 2usize, x, y, u, v)
+    q[i + 6usize] = w
+}
+
+pub fn arc(mut q: [f32], x: f32, y: f32, r: f32, w: f32, c: i32, a: f32, from: f32, to: f32) {
+    let i = reserve(mut q, 3, 8usize)
+    color(mut q, i, c, a)
+    coord(mut q, i + 2usize, x, y, r, w)
+    q[i + 6usize] = from
+    q[i + 7usize] = to
+}
+
+pub fn circle(mut q: [f32], x: f32, y: f32, r: f32, w: f32, c: i32, a: f32) {
+    arc(mut q, x, y, r, w, c, a, 0.0, 6.283185)
+}
+
+pub fn poly(mut q: [f32], x: f32, y: f32, s: f32, c: i32, xy: [i32]) {
+    let i = reserve(mut q, 4, 3usize + xy.len())
+    color(mut q, i, c, 1.0)
+    q[i + 2usize] = xy.len().to_f32()
+    for j in 0usize..xy.len() / 2usize {
+        q[i + 3usize + j * 2usize] = x + xy[j * 2usize].to_f32() * s
+        q[i + 4usize + j * 2usize] = y + xy[j * 2usize + 1usize].to_f32() * s
+    }
+}
+
+// Negative alignment flushes left, zero centers, positive flushes right.
+fn label(mut q: [f32], x: f32, y: f32, size: f32, weight: i32, align: i32, c: i32, n: usize) -> usize {
+    let i = reserve(mut q, 5, 8usize + n)
+    color(mut q, i, c, 1.0)
+    coord(mut q, i + 2usize, x, y, size, weight.to_f32())
+    q[i + 6usize] = align.to_f32()
+    q[i + 7usize] = n.to_f32()
+    i + 8usize
+}
+
+pub fn text(mut q: [f32], x: f32, y: f32, size: f32, weight: i32, align: i32, c: i32, title: str) {
+    let bytes = title.as_bytes()
+    let start = label(mut q, x, y, size, weight, align, c, bytes.len())
+    for i in 0usize..bytes.len() {
+        q[start + i] = bytes[i].to_f32()
+    }
+}
+
+pub fn number(mut q: [f32], x: f32, y: f32, size: f32, align: i32, c: i32, v: i32, digits: usize) {
+    let mut buffer = [0.0; 11]
+    let mut n = 0usize
+    let mut d = v
+    loop {
+        buffer[n] = 48.0 + abs((d % 10).to_f32())
+        d /= 10
+        n += 1usize
+        if d == 0 && n >= digits {
+            break
+        }
+    }
+    if v < 0 {
+        buffer[n] = 45.0
+        n += 1usize
+    }
+    let start = label(mut q, x, y, size, 600, align, c, n)
+    for j in 0usize..n {
+        q[start + j] = buffer[n - 1usize - j]
+    }
+}
+
+fn ingot(mut q: [f32], x: f32, y: f32, s: f32, light: i32, side: i32, end: i32) {
+    poly(mut q, x, y, s, light, [2, 21, 42, 4, 62, 13, 23, 32])
+    poly(mut q, x, y, s, side, [23, 32, 62, 13, 62, 23, 23, 42])
+    poly(mut q, x, y, s, end, [2, 21, 23, 32, 23, 42, 2, 31])
+    line(mut q, x + 23.0 * s, y + 32.0 * s, x + 61.0 * s, y + 13.0 * s, 1.2 * s, WHITE, 0.47)
+}
+
+fn stroke(mut q: [f32], x: f32, y: f32, s: f32, a: vec2, b: vec2, width: f32, color: i32) {
+    line(mut q, x + a.x * s, y + a.y * s, x + b.x * s, y + b.y * s, width * s, color, 1.0)
+}
+
+fn dot_icon(mut q: [f32], x: f32, y: f32, s: f32, center: vec2, radius: f32, color: i32) {
+    circle(mut q, x + center.x * s, y + center.y * s, radius * s, 0.0, color, 1.0)
+}
+
+pub fn item(mut q: [f32], id: i32, cx: f32, cy: f32, size: f32) {
+    let s = size / 64.0
+    let x = cx - size * 0.5
+    let y = cy - size * 0.5
+    match id {
+        1 | 18 => {
+            poly(mut q, x, y, s, 0x5b3620, [3, 57, 50, 10, 55, 15, 9, 63])
+            poly(mut q, x, y, s, 0xc38d50, [3, 55, 49, 9, 54, 14, 8, 61])
+            line(mut q, x + 6.0 * s, y + 55.0 * s, x + 49.0 * s, y + 12.0 * s, s * 1.65, 0xf8d48f, 1.0)
+            poly(mut q, x, y, s, 0x56605d, [15, 3, 33, 8, 48, 15, 59, 35, 61, 52, 52, 39, 37, 24])
+            poly(mut q, x, y, s, 0xa3aaa6, [13, 3, 29, 4, 43, 10, 53, 22, 61, 39, 61, 51, 48, 26, 27, 10])
+            poly(mut q, x, y, s, 0xe5edea, [13, 3, 29, 4, 43, 10, 56, 26, 40, 13, 25, 7])
+            poly(mut q, x, y, s, 0x494039, [31, 15, 38, 9, 54, 25, 47, 32])
+            line(mut q, x + 38.0 * s, y + 13.0 * s, x + 49.0 * s, y + 24.0 * s, 3.0 * s, 0xc6a06c, 1.0)
+            if id == 18 {
+                stroke(mut q, x, y, s, vec2(6.0, 56.0), vec2(24.0, 38.0), 9.0, 0x75432b)
+                stroke(mut q, x, y, s, vec2(21.0, 34.0), vec2(28.0, 41.0), 4.0, GOLD)
+                stroke(mut q, x, y, s, vec2(3.0, 53.0), vec2(9.0, 59.0), 4.0, GOLD)
+                poly(mut q, x, y, s, 0x70afdc, [13, 3, 32, 6, 48, 15, 60, 38, 60, 50, 46, 26, 27, 10])
+                poly(mut q, x, y, s, 0xffd68b, [31, 15, 38, 9, 54, 25, 47, 32])
+                dot_icon(mut q, x, y, s, vec2(43.0, 20.0), 4.5, 0x614731)
+                poly(mut q, x, y, s, 0xe9fcff, [17, 7, 20, 17, 30, 20, 20, 23, 17, 34, 14, 23, 4, 20, 14, 17])
+            }
+        },
+        2 => {
+            poly(mut q, x, y, s, 0x694122, [11, 27, 41, 7, 53, 9, 61, 22, 59, 31, 27, 55])
+            poly(mut q, x, y, s, 0x986137, [10, 28, 41, 7, 53, 9, 24, 33])
+            for i in 0usize..6usize {
+                let t = i.to_f32() * 3.4
+                line(mut q, x + (18.0 + t * 0.47) * s, y + (33.0 + t) * s, x + (48.0 + t * 0.57) * s, y + (11.0 + t) * s, 2.1 * s, if i % 2usize == 0usize {
+                    0x422719
+                } else {
+                    0xefac61
+                }, 0.68)
+            }
+            circle(mut q, x + 19.0 * s, y + 41.0 * s, 16.0 * s, 0.0, 0x4e2a17, 1.0)
+            circle(mut q, x + 19.0 * s, y + 41.0 * s, 13.4 * s, 0.0, 0xeec383, 1.0)
+            for i in 1usize..4usize {
+                circle(mut q, x + 19.5 * s, y + 41.0 * s, i.to_f32() * 3.5 * s, 1.6 * s, 0x93562f, 0.85)
+            }
+        },
+        3 => {
+            for j in 0usize..3usize {
+                let top = y + (22.0 - 11.0 * j.to_f32()) * s
+                ingot(mut q, x, top, s, 0xf2c086, 0xaf6834, 0x804426)
+                line(mut q, x + 25.0 * s, top + 37.0 * s, x + 60.0 * s, top + 20.0 * s, 1.5 * s, 0x7d401f, 0.6)
+            }
+        },
+        4 => {
+            poly(mut q, x, y, s, 0x696e74, [1, 44, 9, 25, 33, 10, 52, 16, 63, 40, 46, 53, 23, 56])
+            poly(mut q, x, y, s, 0xc9c9be, [9, 25, 33, 10, 52, 16, 41, 30, 19, 35])
+            poly(mut q, x, y, s, 0x949692, [2, 44, 9, 25, 20, 34, 23, 56])
+            poly(mut q, x, y, s, 0x4e5359, [23, 56, 41, 30, 52, 16, 63, 40, 46, 53])
+            poly(mut q, x, y, s, 0x858a8d, [41, 30, 52, 17, 52, 34, 44, 44])
+            poly(mut q, x, y, s, 0xe9e4cd, [9, 25, 33, 10, 22, 22])
+        },
+        5 => {
+            poly(mut q, x, y, s, 0x955b33, [0, 41, 14, 37, 17, 25, 30, 19, 38, 12, 54, 20, 55, 32, 64, 43, 42, 52, 25, 55])
+            poly(mut q, x, y, s, 0x6b3a24, [6, 45, 25, 39, 43, 42, 53, 27, 63, 42, 41, 52, 24, 55])
+            for i in 0usize..24usize {
+                let dx = 13.0 + (i * 43usize % 39usize).to_f32()
+                let dy = 47.0 - (i * 23usize % 21usize).to_f32() - (dx - 13.0) * 0.17
+                circle(mut q, x + s * dx, y + s * dy, (1.35 + (i % 3usize).to_f32()) * s, 0.0, if i % 2usize == 0usize {
+                    0xedaa66
+                } else {
+                    0x573321
+                }, 0.85)
+            }
+        },
+        6 => {
+            ingot(mut q, x, y + s * 21.0, s, 0xaaa399, 0x696d6c, 0x474849)
+            ingot(mut q, x, y + s * 9.0, s, 0xd3d1bf, 0x89918f, 0x575b58)
+            line(mut q, x + 42.0 * s, y + 32.0 * s, x + 42.0 * s, y + 41.5 * s, 2.4 * s, 0x283030, 1.0)
+            line(mut q, x + 45.0 * s, y + 43.0 * s, x + 45.0 * s, y + 53.0 * s, 2.4 * s, 0x283030, 1.0)
+        },
+        7 => {
+            circle(mut q, cx, y + 13.0 * s, s * 10.0, 3.6 * s, 0xb9a079, 1.0)
+            circle(mut q, cx, cy + 6.0 * s, 27.0 * s, 0.0, 0xffb446, 0.14)
+            rect(mut q, x + 15.0 * s, y + s * 21.0, s * 34.0, s * 34.0, 5.0 * s, 0xffaf36, 1.0, 0.0)
+            rect(mut q, x + 24.0 * s, y + s * 26.0, s * 16.0, s * 25.0, 6.0 * s, 0xfffaca, 1.0, 0.0)
+            for i in 0usize..2usize {
+                let dx = x + (14.0 + i.to_f32() * 36.0) * s
+                line(mut q, dx, y + 20.0 * s, dx, y + 56.0 * s, 4.0 * s, 0x65503a, 1.0)
+            }
+            poly(mut q, x, y, s, 0x87613d, [9, 22, 22, 10, 42, 10, 55, 22])
+            poly(mut q, x, y, s, 0xe5b96e, [9, 22, 22, 10, 31, 10, 25, 22])
+            rect(mut q, x + 9.0 * s, y + 54.0 * s, 46.0 * s, s * 7.0, 2.0 * s, 0xab7944, 1.0, 0.0)
+        },
+        8 => {
+            circle(mut q, cx, cy, 29.0 * s, 0.0, 0xff882a, 0.13)
+            poly(mut q, x, y, s, 0xb53518, [12, 45, 9, 35, 15, 16, 23, 23, 32, 3, 42, 18, 45, 28, 53, 22, 55, 37, 47, 49, 26, 53])
+            poly(mut q, x, y, s, 0xff8318, [15, 44, 14, 32, 19, 22, 23, 29, 31, 17, 32, 3, 40, 19, 41, 35, 51, 25, 50, 40, 38, 50, 25, 51])
+            poly(mut q, x, y, s, 0xffde5c, [21, 44, 20, 32, 26, 36, 32, 21, 39, 37, 44, 34, 41, 47, 31, 51])
+            poly(mut q, x, y, s, 0xffffcc, [26, 45, 32, 32, 37, 46, 31, 49])
+            for i in 0usize..2usize {
+                let d = if i == 0usize {
+                    1.0
+                } else {
+                    -1.0
+                }
+                let a = vec2(32.0 + 23.0 * d, 41.0)
+                let b = vec2(32.0 - 23.0 * d, 55.0)
+                stroke(mut q, x, y, s, a, b, 12.0, 0x5a301f)
+                stroke(mut q, x, y, s, a - vec2(0.0, 2.0), b - vec2(0.0, 2.0), 5.0, 0xac5323)
+                dot_icon(mut q, x, y, s, b, 5.0, 0xedb060)
+                dot_icon(mut q, x, y, s, b, 2.2, 0x955933)
+            }
+        },
+        9 => {
+            for i in 0usize..2usize {
+                let t = 19.0 * i.to_f32()
+                poly(mut q, x, y + t * s, s, 0x875637, [1, 23, 61, 11, 63, 20, 2, 33])
+                poly(mut q, x, y + t * s, s, 0xe2a766, [1, 22, 60, 10, 63, 13, 2, 26])
+            }
+            for i in 0usize..2usize {
+                let a = x + s * i.to_f32() * 36.0
+                let b = y - s * i.to_f32() * 8.0
+                poly(mut q, a, b, s, 0x75432b, [7, 15, 15, 10, 22, 14, 22, 58, 17, 62, 7, 59])
+                poly(mut q, a, b, s, 0xdaa063, [7, 15, 17, 17, 17, 62, 7, 59])
+                poly(mut q, a, b, s, 0xffde97, [7, 15, 15, 10, 22, 14, 17, 18])
+                dot_icon(mut q, a, b, s, vec2(12.0, 25.0), 2.4, 0x4b3325)
+                dot_icon(mut q, a, b, s, vec2(12.0, 44.0), 2.4, 0x4b3325)
+            }
+        },
+        10 => {
+            poly(mut q, x, y, s, 0x724126, [4, 15, 37, 3, 60, 14, 60, 50, 26, 62, 4, 51])
+            poly(mut q, x, y, s, 0xe9b271, [4, 15, 37, 3, 60, 14, 26, 26])
+            poly(mut q, x, y, s, 0xb06c39, [26, 26, 60, 14, 60, 50, 26, 62])
+            poly(mut q, x, y, s, 0x774324, [31, 30, 55, 21, 55, 45, 31, 54])
+            poly(mut q, x, y, s, 0x4d3020, [9, 23, 22, 29, 22, 54, 9, 48])
+            poly(mut q, x, y, s, 0xdca267, [31, 46, 50, 23, 55, 26, 34, 53, 31, 52])
+            poly(mut q, x, y, s, 0xb97444, [9, 23, 14, 25, 22, 46, 21, 52, 17, 50, 9, 30])
+            poly(mut q, x, y, s, 0xffd69b, [26, 25, 60, 13, 60, 16, 26, 28])
+            poly(mut q, x, y, s, 0x594739, [37, 22, 47, 18, 47, 28, 37, 32])
+            dot_icon(mut q, x, y, s, vec2(42.0, 26.0), 2.7, GOLD)
+        },
+        11 => {
+            poly(mut q, x, y, s, 0x567b2f, [9, 41, 1, 18, 19, 28, 23, 12, 38, 27, 51, 8, 49, 31, 63, 21, 54, 40])
+            poly(mut q, x, y, s, 0xa7bc49, [17, 37, 6, 24, 27, 33, 50, 15, 42, 38])
+            for i in 0usize..4usize {
+                let t = i.to_f32()
+                let p = vec2(13.0 + 12.7 * t, [17.0, 25.0, 13.0, 23.0][i])
+                let shade = if i % 2usize == 0usize {
+                    0xc3a0ff
+                } else {
+                    0xfff4d4
+                }
+                dot_icon(mut q, x, y, s, p, 8.4, shade)
+                dot_icon(mut q, x, y, s, p, 3.8, 0xffac23)
+            }
+            poly(mut q, x, y, s, 0x7b442b, [5, 35, 59, 35, 55, 56, 39, 61, 9, 57])
+            poly(mut q, x, y, s, 0xc47e47, [5, 35, 42, 38, 39, 61, 9, 57])
+            poly(mut q, x, y, s, 0xf2bb73, [2, 32, 41, 35, 62, 30, 62, 38, 41, 43, 2, 40])
+            poly(mut q, x, y, s, 0x8a512d, [7, 46, 41, 49, 41, 52, 8, 49])
+        },
+        12 => {
+            poly(mut q, x, y, s, 0x7b4828, [4, 24, 55, 18, 55, 51, 47, 53, 47, 33, 37, 36, 37, 60, 28, 63, 28, 39, 13, 34, 13, 55, 5, 52])
+            poly(mut q, x, y, s, 0xb67a43, [5, 29, 12, 31, 12, 55, 5, 52])
+            poly(mut q, x, y, s, 0xd19957, [27, 36, 34, 38, 34, 62, 27, 60])
+            poly(mut q, x, y, s, 0x996034, [2, 19, 61, 15, 61, 25, 33, 40, 2, 29])
+            poly(mut q, x, y, s, 0xf1be7a, [2, 19, 31, 5, 61, 15, 33, 31])
+            poly(mut q, x, y, s, 0x66381f, [17, 20, 39, 10, 44, 13, 22, 23])
+            poly(mut q, x, y, s, 0x474949, [30, 6, 37, 3, 50, 13, 45, 18])
+            poly(mut q, x, y, s, 0xdddac7, [30, 6, 37, 3, 50, 13, 42, 11])
+            poly(mut q, x, y, s, 0x49453e, [10, 27, 23, 31, 23, 43, 10, 39])
+            dot_icon(mut q, x, y, s, vec2(16.5, 35.0), 3.6, GOLD)
+        },
+        13 => {
+            poly(mut q, x, y, s, 0x72834a, [3, 45, 21, 34, 24, 17, 46, 3, 39, 22, 61, 14, 44, 36, 25, 41, 14, 58])
+            poly(mut q, x, y, s, 0xf0d38d, [7, 49, 20, 28, 24, 13, 30, 8, 28, 25, 39, 6, 44, 3, 36, 24, 51, 12, 36, 35, 61, 22, 51, 33, 32, 40, 19, 61, 17, 54, 6, 58])
+            poly(mut q, x, y, s, 0xbd8a46, [13, 59, 19, 44, 27, 36, 56, 10, 33, 40, 24, 45])
+            poly(mut q, x, y, s, 0xfff3ba, [12, 48, 26, 31, 40, 10, 32, 31, 21, 39])
+            poly(mut q, x, y, s, 0x6a3d22, [13, 35, 20, 29, 36, 42, 29, 48])
+            stroke(mut q, x, y, s, vec2(18.0, 33.0), vec2(31.0, 44.0), 2.7, 0xd89450)
+        },
+        14 => {
+            circle(mut q, cx, cy, 27.0 * s, 0.0, 0xfbb741, 0.13)
+            poly(mut q, x, y, s, 0xa94913, [35, 2, 45, 21, 54, 35, 53, 48, 44, 58, 29, 62, 16, 56, 9, 46, 14, 31])
+            poly(mut q, x, y, s, 0xec8c12, [35, 2, 41, 22, 50, 34, 45, 50, 26, 57, 13, 46, 14, 31])
+            poly(mut q, x, y, s, 0xffc939, [35, 2, 35, 23, 28, 37, 33, 47, 24, 53, 13, 46, 14, 31])
+            poly(mut q, x, y, s, 0xfff5b4, [34, 10, 25, 30, 21, 42, 17, 39, 19, 30])
+            dot_icon(mut q, x, y, s, vec2(39.0, 40.0), 4.5, 0xffdb64)
+            dot_icon(mut q, x, y, s, vec2(32.0, 48.0), 2.6, 0xffe08a)
+        },
+        15 => {
+            poly(mut q, x, y, s, 0x635958, [2, 46, 10, 28, 23, 11, 44, 6, 57, 17, 61, 43, 46, 58, 20, 58])
+            poly(mut q, x, y, s, 0xb1aaa2, [10, 28, 23, 11, 44, 6, 57, 17, 30, 29, 25, 39])
+            poly(mut q, x, y, s, 0x464651, [29, 30, 57, 17, 61, 43, 45, 57, 24, 57])
+            poly(mut q, x, y, s, 0xcd7745, [6, 45, 15, 30, 30, 34, 24, 51, 15, 52])
+            poly(mut q, x, y, s, 0xffc78a, [6, 45, 15, 30, 30, 34, 16, 39])
+            poly(mut q, x, y, s, 0xa44725, [23, 14, 37, 9, 48, 14, 38, 26, 29, 24])
+            poly(mut q, x, y, s, 0xffb77b, [23, 14, 37, 9, 48, 14, 33, 18])
+            poly(mut q, x, y, s, 0xb85127, [38, 35, 51, 23, 57, 38, 40, 49])
+            poly(mut q, x, y, s, 0xfaad6c, [38, 35, 51, 23, 49, 34, 40, 45])
+        },
+        16 => {
+            poly(mut q, x, y, s, 0x485468, [2, 46, 7, 26, 42, 8, 57, 15, 62, 37, 23, 57])
+            poly(mut q, x, y, s, 0x92a9b5, [23, 57, 24, 35, 57, 15, 62, 37])
+            poly(mut q, x, y, s, 0xc1d1d9, [6, 26, 40, 7, 57, 15, 24, 35])
+            poly(mut q, x, y, s, 0xf3fdff, [8, 28, 19, 18, 35, 29, 24, 35])
+            poly(mut q, x, y, s, 0xd4e3e9, [24, 35, 35, 29, 31, 53, 23, 57])
+            stroke(mut q, x, y, s, vec2(24.0, 35.0), vec2(56.0, 16.0), 2.3, WHITE)
+        },
+        17 => {
+            stroke(mut q, x, y, s, vec2(33.0, 49.0), vec2(58.0, 56.0), 8.0, 0xb1793a)
+            for i in 0usize..3usize {
+                let r = (22.0 - 7.0 * i.to_f32()) * s
+                circle(mut q, cx - 3.0 * s, cy - 3.0 * s, r, 9.0 * s, 0x6d472c, 1.0)
+                circle(mut q, cx - 3.0 * s, cy - 4.0 * s, r, 5.5 * s, 0xe2ad64, 1.0)
+                arc(mut q, cx - 3.0 * s, cy - 5.0 * s, r, 2.3 * s, 0xffdf91, 1.0, 3.0, 5.18)
+            }
+            poly(mut q, x, y, s, 0x8f562e, [26, 33, 35, 33, 42, 54, 30, 58])
+            stroke(mut q, x, y, s, vec2(30.0, 36.0), vec2(36.0, 54.0), 3.0, 0xeac078)
+        },
+        19 => {
+            poly(mut q, x, y, s, 0xa56835, [6, 4, 29, 4, 29, 24, 39, 32, 38, 44, 5, 44])
+            poly(mut q, x, y, s, 0xffc378, [4, 4, 30, 4, 29, 11, 4, 11])
+            poly(mut q, x, y, s, 0x3d302a, [16, 16, 41, 16, 45, 33, 60, 42, 62, 56, 53, 60, 17, 60])
+            poly(mut q, x, y, s, 0x975026, [18, 17, 41, 17, 44, 34, 58, 41, 60, 50, 53, 53, 17, 53])
+            poly(mut q, x, y, s, 0xe19046, [19, 23, 31, 23, 34, 40, 47, 42, 52, 51, 19, 51])
+            poly(mut q, x, y, s, 0x6c452e, [16, 14, 43, 14, 44, 23, 16, 23])
+            poly(mut q, x, y, s, 0xffcb7d, [16, 14, 43, 14, 43, 18, 16, 18])
+            for i in 0usize..3usize {
+                let t = i.to_f32()
+                stroke(mut q, x, y + s * t * 6.0, s, vec2(31.0 + 3.0 * t, 28.0), vec2(41.0 + 3.0 * t, 25.0), 2.8, GOLD)
+            }
+            stroke(mut q, x, y, s, vec2(18.0, 54.0), vec2(58.0, 54.0), 2.5, 0xefe5bb)
+        },
+        20 => {
+            rect(mut q, x + 17.0 * s, y + 9.0 * s, 30.0 * s, 24.0 * s, 6.0 * s, 0xf1c285, 1.0, 6.0 * s)
+            poly(mut q, x, y, s, 0x5f3925, [2, 26, 62, 26, 59, 57, 5, 57])
+            poly(mut q, x, y, s, 0xd59350, [2, 26, 62, 26, 61, 44, 3, 44])
+            poly(mut q, x, y, s, 0xffd188, [2, 26, 62, 26, 62, 31, 2, 31])
+            for i in 0usize..2usize {
+                let a = x + i.to_f32() * 32.0 * s
+                rect(mut q, a + 11.0 * s, y + 28.0 * s, 9.0 * s, 29.0 * s, s, 0x674330, 1.0, 0.0)
+                rect(mut q, a + 10.0 * s, y + 38.0 * s, 11.0 * s, 10.0 * s, s, GOLD, 1.0, 0.0)
+            }
+            poly(mut q, x, y, s, 0x919caa, [44, 27, 55, 3, 63, 7, 54, 27])
+            poly(mut q, x, y, s, 0xdee5e8, [55, 3, 60, 5, 49, 27, 44, 27])
+        },
+        21 => {
+            poly(mut q, x, y, s, 0xac723c, [2, 18, 43, 4, 63, 22, 32, 59, 27, 59])
+            poly(mut q, x, y, s, 0x284c47, [5, 19, 44, 9, 59, 21, 30, 54])
+            poly(mut q, x, y, s, 0x4fae9c, [0, 19, 40, 3, 64, 20, 32, 36])
+            poly(mut q, x, y, s, 0xbfe5ca, [0, 19, 40, 3, 32, 36])
+            poly(mut q, x, y, s, 0xf4d58e, [0, 19, 40, 3, 13, 26])
+            poly(mut q, x, y, s, 0x246859, [40, 3, 64, 20, 51, 27])
+            stroke(mut q, x, y, s, vec2(30.0, 35.0), vec2(30.0, 56.0), 3.3, 0xf8cb7b)
+            stroke(mut q, x, y, s, vec2(2.0, 19.0), vec2(31.0, 35.0), 3.5, 0xc48744)
+            stroke(mut q, x, y, s, vec2(32.0, 35.0), vec2(62.0, 20.0), 3.5, 0xe1a353)
+            stroke(mut q, x, y, s, vec2(23.0, 57.0), vec2(38.0, 57.0), 4.7, GOLD)
+        },
+        _ => {},
+    }
+}

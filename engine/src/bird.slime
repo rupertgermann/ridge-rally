@@ -1,0 +1,727 @@
+//! Birds from a wren-sized finch to an eagle, built from one anatomy. A single
+//! skin runs from the tail over the back and neck to the tip of the bill. The
+//! wing has a shoulder, a wrist and separate primaries, so the same skeleton
+//! folds against the flank, beats, glides and brakes.
+
+use crate.mesh.{Mesh, vertex, cell, face}
+
+use crate.valley.{ramp}
+
+pub const FINCH: i32 = 0
+
+pub const THRUSH: i32 = 1
+
+pub const RAVEN: i32 = 2
+
+pub const DUCK: i32 = 3
+
+pub const GOOSE: i32 = 4
+
+pub const EAGLE: i32 = 5
+
+/// Everything that moves. The body axes are orthonormal.
+@copy
+pub struct Pose {
+    pub p: vec3,
+    pub front: vec3,
+    pub up: vec3,
+    /// 0 folded against the flank, 1 fully open.
+    pub open: f32,
+    /// Phase of the beat. The wing rises through 0 and falls through pi.
+    pub beat: f32,
+    /// 0 in a glide, 1 in a full beat.
+    pub power: f32,
+    pub fan: f32,
+    /// Yaw and pitch of the head away from the body.
+    pub gaze: vec2,
+    /// 0 with the neck stretched ahead, 1 with the head carried high.
+    pub carriage: f32,
+    /// 0 with the feet tucked away, 1 standing.
+    pub legs: f32,
+}
+
+// Metres. Trunk, neck, head and bill follow each other along the spine.
+@copy
+struct Build {
+    trunk: vec3,
+    neck: vec2,
+    head: f32,
+    bill: vec3,
+    span: f32,
+    chord: f32,
+    /// Where the wing starts to taper, and how far the primaries separate.
+    tip: vec2,
+    tail: vec3,
+    leg: f32,
+}
+
+@copy
+struct Plumage {
+    back: vec3,
+    belly: vec3,
+    breast: vec3,
+    neck: vec3,
+    crown: vec3,
+    face: vec3,
+    bill: vec3,
+    covert: vec3,
+    flight: vec3,
+    tail: vec3,
+    foot: vec3,
+}
+
+fn build(kind: i32) -> Build {
+    match kind {
+        FINCH => Build {
+            trunk: vec3(0.092, 0.027, 0.029),
+            neck: vec2(0.012, 0.74),
+            head: 0.0162,
+            bill: vec3(0.0125, 0.0052, 0.0),
+            span: 0.128,
+            chord: 0.056,
+            tip: vec2(0.58, 0.0),
+            tail: vec3(0.061, 0.0105, -0.16),
+            leg: 0.033,
+        },
+        THRUSH => Build {
+            trunk: vec3(0.132, 0.037, 0.041),
+            neck: vec2(0.018, 0.74),
+            head: 0.0205,
+            bill: vec3(0.022, 0.0053, 0.14),
+            span: 0.187,
+            chord: 0.077,
+            tip: vec2(0.6, 0.0),
+            tail: vec3(0.094, 0.014, -0.07),
+            leg: 0.052,
+        },
+        RAVEN => Build {
+            trunk: vec3(0.29, 0.073, 0.079),
+            neck: vec2(0.062, 0.86),
+            head: 0.042,
+            bill: vec3(0.076, 0.0165, 0.24),
+            span: 0.61,
+            chord: 0.186,
+            tip: vec2(0.72, 1.0),
+            tail: vec3(0.215, 0.027, 0.3),
+            leg: 0.105,
+        },
+        DUCK => Build {
+            trunk: vec3(0.32, 0.086, 0.073),
+            neck: vec2(0.115, 0.5),
+            head: 0.0345,
+            bill: vec3(0.054, 0.0115, -0.06),
+            span: 0.44,
+            chord: 0.122,
+            tip: vec2(0.46, 0.0),
+            tail: vec3(0.085, 0.031, 0.32),
+            leg: 0.052,
+        },
+        GOOSE => Build {
+            trunk: vec3(0.49, 0.121, 0.115),
+            neck: vec2(0.33, 0.37),
+            head: 0.0435,
+            bill: vec3(0.054, 0.0165, 0.0),
+            span: 0.86,
+            chord: 0.235,
+            tip: vec2(0.52, 0.45),
+            tail: vec3(0.15, 0.052, 0.18),
+            leg: 0.11,
+        },
+        _ => Build {
+            trunk: vec3(0.43, 0.108, 0.101),
+            neck: vec2(0.075, 0.83),
+            head: 0.0545,
+            bill: vec3(0.058, 0.022, 0.52),
+            span: 1.06,
+            chord: 0.32,
+            tip: vec2(0.76, 1.0),
+            tail: vec3(0.27, 0.045, 0.12),
+            leg: 0.0,
+        },
+    }
+}
+
+// Linear light. The finches and thrushes change dress with the country, and
+// a drake keeps a different coat from his mate.
+fn plumage(kind: i32, coat: i32) -> Plumage {
+    let ink = vec3(0.012, 0.012, 0.015)
+    let base = Plumage {
+        back: ink,
+        belly: ink,
+        breast: ink,
+        neck: ink,
+        crown: ink,
+        face: ink,
+        bill: ink,
+        covert: ink,
+        flight: ink * 0.7,
+        tail: ink * 0.8,
+        foot: ink,
+    }
+    let pale = vec3(0.56, 0.53, 0.47)
+    let bark = vec3(0.118, 0.079, 0.047)
+    match kind {
+        FINCH => match coat {
+            // Junco, bluebird, snow bunting and siskin.
+            0 => Plumage {
+                back: vec3(0.125, 0.075, 0.047),
+                belly: pale,
+                breast: vec3(0.066, 0.069, 0.077),
+                neck: vec3(0.056, 0.059, 0.067),
+                crown: vec3(0.047, 0.049, 0.057),
+                face: vec3(0.052, 0.053, 0.06),
+                bill: vec3(0.71, 0.47, 0.37),
+                covert: vec3(0.083, 0.071, 0.062),
+                flight: vec3(0.052, 0.05, 0.05),
+                tail: vec3(0.045, 0.045, 0.05),
+                foot: vec3(0.31, 0.19, 0.14),
+                ..base,
+            },
+            1 => Plumage {
+                back: vec3(0.032, 0.178, 0.49),
+                belly: pale,
+                breast: vec3(0.17, 0.37, 0.57),
+                neck: vec3(0.05, 0.23, 0.53),
+                crown: vec3(0.029, 0.187, 0.54),
+                face: vec3(0.07, 0.29, 0.57),
+                covert: vec3(0.031, 0.175, 0.5),
+                flight: vec3(0.027, 0.079, 0.193),
+                tail: vec3(0.024, 0.114, 0.33),
+                ..base,
+            },
+            2 => Plumage {
+                back: vec3(0.31, 0.24, 0.17),
+                belly: vec3(0.86, 0.86, 0.84),
+                breast: vec3(0.8, 0.77, 0.71),
+                neck: vec3(0.76, 0.66, 0.52),
+                crown: vec3(0.52, 0.36, 0.21),
+                face: vec3(0.81, 0.74, 0.63),
+                bill: vec3(0.63, 0.41, 0.15),
+                covert: vec3(0.77, 0.75, 0.71),
+                flight: vec3(0.036, 0.034, 0.036),
+                tail: vec3(0.05, 0.047, 0.047),
+                ..base,
+            },
+            _ => Plumage {
+                back: vec3(0.19, 0.17, 0.055),
+                belly: vec3(0.63, 0.57, 0.27),
+                breast: vec3(0.61, 0.48, 0.08),
+                neck: vec3(0.37, 0.31, 0.078),
+                crown: vec3(0.17, 0.15, 0.055),
+                face: vec3(0.5, 0.41, 0.093),
+                bill: vec3(0.33, 0.27, 0.22),
+                covert: vec3(0.077, 0.068, 0.04),
+                flight: vec3(0.043, 0.041, 0.034),
+                tail: vec3(0.055, 0.052, 0.034),
+                foot: vec3(0.27, 0.17, 0.11),
+                ..base,
+            },
+        },
+        THRUSH => match coat {
+            // Robin and lark.
+            0 => Plumage {
+                back: vec3(0.098, 0.093, 0.085),
+                belly: vec3(0.6, 0.48, 0.38),
+                breast: vec3(0.57, 0.148, 0.031),
+                neck: vec3(0.063, 0.057, 0.054),
+                crown: vec3(0.029, 0.027, 0.027),
+                face: vec3(0.052, 0.047, 0.045),
+                bill: vec3(0.71, 0.43, 0.058),
+                covert: vec3(0.1, 0.093, 0.084),
+                flight: vec3(0.061, 0.056, 0.052),
+                tail: vec3(0.032, 0.03, 0.03),
+                foot: vec3(0.23, 0.13, 0.072),
+                ..base,
+            },
+            _ => Plumage {
+                back: vec3(0.27, 0.183, 0.104),
+                belly: vec3(0.71, 0.63, 0.5),
+                breast: vec3(0.52, 0.38, 0.23),
+                neck: vec3(0.33, 0.227, 0.133),
+                crown: vec3(0.187, 0.12, 0.068),
+                face: vec3(0.48, 0.35, 0.2),
+                bill: vec3(0.27, 0.21, 0.16),
+                covert: vec3(0.25, 0.169, 0.095),
+                flight: vec3(0.112, 0.08, 0.052),
+                tail: vec3(0.06, 0.045, 0.034),
+                foot: vec3(0.39, 0.23, 0.15),
+                ..base,
+            },
+        },
+        RAVEN => Plumage {
+            back: vec3(0.013, 0.014, 0.02),
+            covert: vec3(0.014, 0.016, 0.024),
+            ..base,
+        },
+        DUCK => if coat == 0 {
+            Plumage {
+                back: vec3(0.31, 0.29, 0.265),
+                belly: vec3(0.61, 0.6, 0.57),
+                breast: vec3(0.118, 0.041, 0.021),
+                neck: vec3(0.006, 0.112, 0.053),
+                crown: vec3(0.006, 0.093, 0.047),
+                face: vec3(0.007, 0.131, 0.066),
+                bill: vec3(0.61, 0.52, 0.075),
+                covert: vec3(0.27, 0.247, 0.222),
+                flight: vec3(0.113, 0.098, 0.088),
+                tail: vec3(0.71, 0.69, 0.66),
+                foot: vec3(0.77, 0.24, 0.025),
+                ..base,
+            }
+        } else {
+            Plumage {
+                back: vec3(0.167, 0.105, 0.058),
+                belly: vec3(0.43, 0.32, 0.206),
+                breast: vec3(0.285, 0.18, 0.099),
+                neck: vec3(0.33, 0.225, 0.133),
+                crown: vec3(0.095, 0.06, 0.035),
+                face: vec3(0.37, 0.257, 0.153),
+                bill: vec3(0.52, 0.22, 0.055),
+                covert: vec3(0.19, 0.126, 0.074),
+                flight: vec3(0.103, 0.075, 0.052),
+                tail: vec3(0.35, 0.257, 0.165),
+                foot: vec3(0.77, 0.24, 0.025),
+                ..base,
+            }
+        },
+        GOOSE => Plumage {
+            back: vec3(0.152, 0.112, 0.077),
+            belly: vec3(0.63, 0.59, 0.53),
+            breast: vec3(0.42, 0.35, 0.28),
+            covert: vec3(0.171, 0.127, 0.089),
+            flight: vec3(0.062, 0.05, 0.041),
+            tail: vec3(0.021, 0.02, 0.02),
+            ..base,
+        },
+        _ => Plumage {
+            back: bark * 0.63,
+            belly: bark * 0.52,
+            breast: bark * 0.58,
+            neck: vec3(0.75, 0.73, 0.68),
+            crown: vec3(0.83, 0.81, 0.77),
+            face: vec3(0.83, 0.81, 0.77),
+            bill: vec3(0.79, 0.49, 0.036),
+            covert: bark * 0.76,
+            flight: bark * 0.37,
+            tail: vec3(0.83, 0.81, 0.78),
+            foot: vec3(0.75, 0.48, 0.05),
+            ..base,
+        },
+    }
+}
+
+@copy
+struct Ring {
+    c: vec3,
+    /// Direction of the spine at this point.
+    axis: vec3,
+    size: vec2,
+    over: vec3,
+    under: vec3,
+}
+
+pub const PLUME: f32 = 60.0
+
+const VANE: f32 = 61.0
+
+/// The scene shader unpacks a colour in steps of 1/1024 and, from the
+/// fractions, a position on the skin that places every feather, scale and vein.
+pub fn paint(kind: f32, tone: vec3, skin: vec3) -> vec4 {
+    let q = skin * 0.2 + vec3(0.5)
+    vec4(kind, (tone.x * 1024.0).floor() + q.x, (tone.y * 1024.0).floor() + q.y, (tone.z * 1024.0).floor() + q.z)
+}
+
+/// Cosine and sine together. A resting joint is exactly zero, which is the
+/// slowest input the library has, so answer that one directly.
+pub fn spin(angle: f32) -> vec2 {
+    let a = angle - 6.2831853 * floor(angle * 0.15915494 + 0.5)
+    if a == 0.0 {
+        vec2(1.0, 0.0)
+    } else {
+        vec2(a.cos(), a.sin())
+    }
+}
+
+/// Next point around a circle, `step` holding the cosine and sine of the turn.
+/// Exact multiples of pi are the slowest inputs the sine function has.
+pub fn around(a: vec2, step: vec2) -> vec2 {
+    vec2(a.x * step.x - a.y * step.y, a.x * step.y + a.y * step.x)
+}
+
+pub const SIXTH: vec2 = vec2(0.5, 0.8660254)
+
+pub const TENTH: vec2 = vec2(0.809017, 0.5877853)
+
+const THIRD: vec2 = vec2(-0.5, 0.8660254)
+
+fn lathe(mut v: [f32], mut ids: [u32], mut m: Mesh, rings: [Ring], count: usize, side: vec3, fine: bool) {
+    let first = m.vertex
+    let mut along = 0.0
+    let row = if fine {
+        11usize
+    } else {
+        7usize
+    }
+    let step = if fine {
+        TENTH
+    } else {
+        SIXTH
+    }
+    for j in 0usize..count {
+        let r = rings[j]
+        let before = rings[j.saturating_sub(1usize)]
+        let after = rings[min(j + 1usize, count - 1usize)]
+        let taper = (before.size.x - after.size.x) / max(0.004, (after.c - before.c).len())
+        let top = cross(side, r.axis).normalize()
+        if j > 0usize {
+            along += (r.c - before.c).len()
+        }
+        let mut a = vec2(1.0, 0.0)
+        for i in 0usize..row {
+            let x = a.x
+            let y = a.y
+            let n = (side * (x * r.size.y) + top * (y * r.size.x) + r.axis * (taper * r.size.x)).normalize()
+            let shade = 0.5 + 0.5 * clamp(y * 2.6 + 0.35, -1.0, 1.0)
+            let tone = r.under + (r.over - r.under) * shade
+            vertex(mut v, mut m, r.c + side * (x * r.size.x) + top * (y * r.size.y), n, paint(PLUME, tone, vec3(along * 2.0, i.to_f32() / (row - 1usize).to_f32(), r.size.x * 8.0)))
+            if j > 0usize && i > 0usize {
+                cell(mut ids, mut m, first + (j - 1usize) * row + i - 1usize, row)
+            }
+            a = around(a, step)
+        }
+    }
+}
+
+fn spun(v: vec3, axis: vec3, angle: f32) -> vec3 {
+    let turn = spin(angle)
+    let c = turn.x
+    v * c + cross(axis, v) * turn.y + axis * (dot(axis, v) * (1.0 - c))
+}
+
+fn body(mut v: [f32], mut ids: [u32], mut m: Mesh, q: Pose, b: Build, c: Plumage, kind: i32, fine: bool) {
+    let side = cross(q.front, q.up)
+    let mut rings = [Ring { c: q.p, axis: q.front, size: vec2(0.0), over: c.back, under: c.belly }; 17]
+    let profile = [vec3(-0.53, 0.2, 0.24), vec3(-0.4, 0.55, 0.11), vec3(-0.19, 0.89, 0.02), vec3(0.06, 1.0, 0.0), vec3(0.28, 0.87, 0.03), vec3(0.42, 0.64, 0.14)]
+    let mut n = 0usize
+    for i in 0usize..6usize {
+        let r = profile[i]
+        rings[n].c = q.p + q.front * (r.x * b.trunk.x) + q.up * (r.z * b.trunk.z)
+        rings[n].size = b.trunk.yz * r.y
+        if i > 3usize {
+            rings[n].under = c.breast
+        }
+        n += 1usize
+    }
+    if kind == DUCK || kind == GOOSE {
+        // A white stern under a dark tail.
+        rings[0].under = vec3(0.71, 0.69, 0.66)
+        rings[1].under = rings[0].under
+    }
+    let base = rings[5].c
+    let heading = spun(q.front, q.up, -q.gaze.x)
+    let level = vec3(heading.x, heading.y * 0.35, heading.z).normalize()
+    let nod = spin(q.gaze.y)
+    let nose = (level * nod.x + vec3(0.0, 1.0, 0.0) * nod.y).normalize()
+    let rise = 0.16 + 1.12 * q.carriage
+    let lean = spin(rise)
+    let reach = q.front * lean.x + q.up * lean.y
+    let stretch = b.neck.x * (1.0 + 0.16 * (1.0 - q.carriage))
+    let skull = base + reach * (stretch + b.head * 0.7) + nose * (b.head * 0.42)
+    let throat = skull - nose * (b.head * 0.55)
+    let handle = base + q.front * (stretch * 0.42)
+    let bends = if stretch > b.head * 2.0 {
+        4usize
+    } else {
+        2usize
+    }
+    for i in 1usize..bends {
+        let t = i.to_f32() / bends.to_f32()
+        let a = base + (handle - base) * t
+        let z = handle + (throat - handle) * t
+        rings[n].c = a + (z - a) * t
+        rings[n].axis = (z - a).normalize()
+        let w = mix(b.trunk.y * 0.62, b.head * b.neck.y * 1.2, sqrt(t))
+        rings[n].size = vec2(w, w * 1.05)
+        rings[n].over = c.neck
+        rings[n].under = if t < 0.4 && kind == DUCK {
+            c.breast
+        } else {
+            c.neck
+        }
+        n += 1usize
+    }
+    let skull_side = cross(nose, cross(side, nose)).normalize()
+    let bones = [vec3(-0.82, 0.72, -0.04), vec3(-0.2, 1.0, 0.05), vec3(0.42, 0.93, 0.03), vec3(0.88, 0.6, -0.1)]
+    let brow = cross(skull_side, nose).normalize()
+    for i in 0usize..4usize {
+        let r = bones[i]
+        rings[n].c = skull + nose * (r.x * b.head) + brow * (r.z * b.head)
+        rings[n].axis = nose
+        rings[n].size = vec2(b.head * r.y * 0.92, b.head * r.y)
+        rings[n].over = c.crown
+        // The cheek patch of a goose is its brightest mark.
+        rings[n].under = if kind == GOOSE && (i == 1usize || i == 2usize) {
+            vec3(0.74, 0.72, 0.68)
+        } else {
+            c.face
+        }
+        n += 1usize
+    }
+    let root = skull + nose * (b.head * 0.83) - brow * (b.head * 0.14)
+    let flat = if kind == DUCK {
+        1.45
+    } else {
+        0.86
+    }
+    for i in 0usize..3usize {
+        let t = i.to_f32() * 0.5
+        let depth = b.bill.y * mix(1.0, if kind == DUCK {
+            0.52
+        } else {
+            0.16
+        }, t * t)
+        rings[n].c = root + nose * (b.bill.x * t) - brow * (b.bill.z * b.bill.x * t * t)
+        rings[n].axis = nose
+        rings[n].size = vec2(depth * flat * if kind == DUCK {
+            1.0 + 0.7 * t
+        } else {
+            1.0
+        }, depth)
+        rings[n].over = c.bill
+        rings[n].under = c.bill * 0.86
+        n += 1usize
+    }
+    lathe(mut v, mut ids, mut m, rings, n, side, fine)
+    if fine {
+        eyes(mut v, mut ids, mut m, skull, nose, brow, cross(nose, brow), b.head, kind)
+    }
+}
+
+fn eyes(mut v: [f32], mut ids: [u32], mut m: Mesh, skull: vec3, nose: vec3, brow: vec3, side: vec3, head: f32, kind: i32) {
+    let iris = if kind == EAGLE {
+        vec3(0.71, 0.52, 0.11)
+    } else {
+        vec3(0.006, 0.005, 0.004)
+    }
+    for j in 0usize..2usize {
+        let out = side * (j.to_f32() * 2.0 - 1.0)
+        let c = skull + nose * (head * 0.4) + brow * (head * 0.24) + out * (head * 0.8)
+        let first = m.vertex
+        vertex(mut v, mut m, c + out * (head * 0.17), out, paint(PLUME, vec3(0.002), vec3(0.0)))
+        let mut a = vec2(1.0, 0.0)
+        for i in 0usize..7usize {
+            let n = nose * a.x + brow * a.y
+            vertex(mut v, mut m, c + n * (head * 0.215), (n + out * 0.6).normalize(), paint(PLUME, iris, vec3(0.0)))
+            if i > 0usize {
+                face(mut ids, mut m, first, first + i, first + i + 1usize)
+            }
+            a = around(a, SIXTH)
+        }
+    }
+}
+
+// Half-width of the wing at each station, as shares of the chord ahead of and
+// behind the bone. The trailing edge steps where one feather overlaps the next.
+fn outline(s: f32, tip: f32) -> vec2 {
+    let t = clamp((s - tip) / max(0.05, 1.0 - tip), 0.0, 1.0)
+    let taper = sqrt(max(0.0, 1.0 - t * t))
+    let root = 0.86 + 0.14 * ramp(0.0, 0.25, s)
+    vec2(0.27 * (0.35 + 0.65 * taper), 0.73 * root * taper)
+}
+
+fn wing(mut v: [f32], mut ids: [u32], mut m: Mesh, q: Pose, b: Build, c: Plumage, kind: i32, hand: f32, fine: bool) {
+    let out = cross(q.front, q.up) * hand
+    let open = ramp(0.0, 1.0, q.open)
+    let lift = if kind == EAGLE {
+        0.09
+    } else if kind == RAVEN {
+        0.12
+    } else {
+        0.05
+    }
+    let swing = mix(0.0, if kind == GOOSE {
+        0.56
+    } else {
+        0.88
+    }, q.power)
+    // The wrist trails the shoulder. On the upstroke the hand folds back to
+    // slip through the air and opens again at the top.
+    let stroke = spin(q.beat)
+    let a = spin(lift + swing * stroke.y)
+    let z = spin(lift * 0.6 + swing * 1.18 * spin(q.beat - 0.74).y)
+    let fold = q.power * max(0.0, stroke.x)
+    let arm = (out * a.x + q.up * a.y + q.front * (0.16 - 0.1 * fold)).normalize()
+    let tipward = (out * z.x + q.up * z.y - q.front * (0.13 + 0.82 * fold)).normalize()
+    let load = mix(0.09, 0.055 - 0.13 * stroke.x, q.power)
+    let wrist = 0.43
+    let shoulder = q.p + q.front * (0.25 * b.trunk.x) + q.up * (0.5 * b.trunk.z) + out * (0.5 * b.trunk.y)
+    let stations = if fine {
+        13usize
+    } else {
+        7usize
+    }
+    let reach = if b.tip.y > 0.9 {
+        b.tip.x + 0.06
+    } else {
+        1.0
+    }
+    let first = m.vertex
+    for i in 0usize..stations {
+        let s = i.to_f32() / (stations - 1usize).to_f32() * reach
+        let bone = shoulder + arm * (min(s, wrist) * b.span) + tipward * (max(0.0, s - wrist) * b.span)
+        let along = arm + (tipward - arm) * ramp(wrist - 0.12, wrist + 0.12, s)
+        let twist = spin(q.power * 0.42 * s * stroke.x + 0.07)
+        let up = cross(along, q.front * hand).normalize()
+        let ahead = (q.front * twist.x + up * twist.y).normalize()
+        let edge = outline(s, b.tip.x)
+        let step = if fine && i % 2usize == 1usize {
+            0.93
+        } else {
+            1.0
+        }
+        // Folded, the bones double back and the feathers stack along the flank.
+        let back = 0.3 - s / reach * 1.06
+        let tuck = abs(s / reach * 1.04 - 0.36) * 1.5
+        let slim = sqrt(max(0.0, 1.0 - tuck * tuck * sqrt(tuck))) * min(1.0, 0.24 + 1.5 * sqrt(s))
+        let stern = b.tail.x * 0.42 * ramp(0.6, 1.0, s / reach)
+        for k in 0usize..3usize {
+            let t = k.to_f32() * 0.5
+            let camber = 0.09 * (1.0 - (2.0 * t - 0.72) * (2.0 * t - 0.72))
+            let spread = bone + ahead * (b.chord * (edge.x - t * (edge.x + edge.y * step))) + up * (b.chord * camber)
+            let flank = spin(0.62 + (t - 0.5) * 1.75 * slim)
+            let hug = mix(1.07, 0.2, ramp(0.42, 1.0, s / reach))
+            let rest = q.p + q.front * (back * b.trunk.x - stern) + out * (flank.x * b.trunk.y * hug) + q.up * (b.trunk.z * (flank.y * hug + 0.1 + 0.27 * ramp(0.42, 1.0, s / reach)))
+            let n = (out * flank.x + q.up * flank.y) * (1.0 - open) + up * open
+            let outer = ramp(0.45, 0.85, s)
+            let mut tone = c.covert + (c.flight - c.covert) * max(ramp(0.32, 0.86, t), outer * 0.8)
+            if kind == DUCK && k == 2usize && s > 0.17 && s < 0.41 {
+                tone = tone + (vec3(0.022, 0.055, 0.41) - tone) * (0.35 + 0.65 * open)
+            }
+            vertex(mut v, mut m, rest + (spread - rest) * open, n.normalize(), paint(VANE, tone, vec3(s, t, b.span)))
+            if i > 0usize && k > 0usize {
+                cell(mut ids, mut m, first + (i - 1usize) * 3usize + k - 1usize, 3usize)
+            }
+        }
+    }
+    if b.tip.y > 0.0 && open > 0.3 {
+        primaries(mut v, mut ids, mut m, q, b, c, shoulder + arm * (wrist * b.span), tipward, open, load, hand, fine)
+    }
+}
+
+// Broad wings end in slots. Each primary bends on its own under the load.
+fn primaries(mut v: [f32], mut ids: [u32], mut m: Mesh, q: Pose, b: Build, c: Plumage, wrist: vec3, along: vec3, open: f32, load: f32, hand: f32, fine: bool) {
+    let up = cross(along, q.front * hand).normalize()
+    let count = if fine {
+        6usize
+    } else {
+        4usize
+    }
+    for i in 0usize..count {
+        let t = i.to_f32() / (count - 1usize).to_f32()
+        let splay = spin(mix(-0.1, 1.02, t) * mix(0.55, 1.0, b.tip.y))
+        let dir = (along * splay.x - q.front * splay.y).normalize()
+        let across = cross(up, dir).normalize()
+        let base = wrist + along * (b.span * (b.tip.x - 0.5 - 0.05 * t)) + q.front * (b.chord * mix(0.17, -0.42, t))
+        let length = b.span * mix(0.34, 0.25, t) * (1.0 - 0.13 * (1.0 - t) * (1.0 - t)) * open
+        let first = m.vertex
+        for j in 0usize..4usize {
+            let s = j.to_f32() / 3.0
+            let bend = up * (length * s * s * load * 2.7 * mix(1.0, 0.5, t))
+            let width = b.chord * 0.108 * [1.05, 1.0, 0.82, 0.16][j]
+            let at = base + dir * (length * s) + bend
+            let tone = c.flight * mix(1.0, 0.72, s)
+            for k in 0usize..2usize {
+                let e = k.to_f32() * 2.0 - 1.0
+                vertex(mut v, mut m, at + across * (width * e), up, paint(VANE, tone, vec3(0.0, e, 0.0)))
+            }
+            if j > 0usize {
+                cell(mut ids, mut m, first + (j - 1usize) * 2usize, 2usize)
+            }
+        }
+    }
+}
+
+fn tail(mut v: [f32], mut ids: [u32], mut m: Mesh, q: Pose, b: Build, c: Plumage, fine: bool) {
+    let side = cross(q.front, q.up)
+    let root = q.p - q.front * (0.47 * b.trunk.x) + q.up * (0.27 * b.trunk.z)
+    let blades = if fine {
+        9usize
+    } else {
+        5usize
+    }
+    let first = m.vertex
+    for i in 0usize..blades {
+        let t = i.to_f32() / (blades - 1usize).to_f32() * 2.0 - 1.0
+        let a = spin(t * (0.07 + 0.62 * q.fan))
+        let length = b.tail.x * (1.0 - b.tail.z * t * t) * if fine && i % 2usize == 1usize {
+            0.95
+        } else {
+            1.0
+        }
+        let dir = side * a.y - q.front * a.x
+        let arch = q.up * (-0.16 * t * t * b.tail.y)
+        for j in 0usize..3usize {
+            let s = j.to_f32() * 0.5
+            let at = root + side * (t * b.tail.y * mix(0.7, 1.0, s)) + dir * (length * s) + arch
+            let tone = c.tail * mix(1.0, 0.83, s)
+            vertex(mut v, mut m, at, (q.up + side * (t * 0.3)).normalize(), paint(VANE, tone, vec3(0.3 + 0.35 * (0.5 + 0.5 * t), 1.0, b.tail.x * 2.0)))
+            if i > 0usize && j > 0usize {
+                cell(mut ids, mut m, first + (i - 1usize) * 3usize + j - 1usize, 3usize)
+            }
+        }
+    }
+}
+
+pub fn bone(mut v: [f32], mut ids: [u32], mut m: Mesh, a: vec3, b: vec3, r: f32, tone: vec3) {
+    let axis = (b - a).normalize()
+    let east = cross(axis, vec3(axis.z, 0.3, -axis.x)).normalize()
+    let north = cross(axis, east)
+    let first = m.vertex
+    let mut t = vec2(1.0, 0.0)
+    for i in 0usize..4usize {
+        let n = east * t.x + north * t.y
+        vertex(mut v, mut m, a + n * r, n, paint(PLUME, tone, vec3(0.0)))
+        vertex(mut v, mut m, b + n * (r * 0.72), n, paint(PLUME, tone, vec3(0.0)))
+        if i > 0usize {
+            cell(mut ids, mut m, first + 2usize * i - 2usize, 2usize)
+        }
+        t = around(t, THIRD)
+    }
+}
+
+fn legs(mut v: [f32], mut ids: [u32], mut m: Mesh, q: Pose, b: Build, c: Plumage) {
+    let side = cross(q.front, q.up)
+    let ahead = vec3(q.front.x, 0.0, q.front.z).normalize()
+    let down = vec3(0.0, -1.0, 0.0)
+    for j in 0usize..2usize {
+        let sign = j.to_f32() * 2.0 - 1.0
+        let hip = q.p - q.front * (0.05 * b.trunk.x) - q.up * (0.72 * b.trunk.z) + side * (sign * 0.42 * b.trunk.y)
+        let foot = hip + down * (b.leg * q.legs) + ahead * (b.leg * mix(-0.9, 0.16, q.legs))
+        let ankle = hip + (foot - hip) * 0.44 - ahead * (b.leg * 0.2 * q.legs)
+        let thick = b.leg * 0.052
+        bone(mut v, mut ids, mut m, hip, ankle, thick * 1.35, c.foot)
+        bone(mut v, mut ids, mut m, ankle, foot, thick, c.foot)
+        for i in 0usize..4usize {
+            let toe = ahead * [0.905, 1.0, 0.905, -1.0][i] + side * [-0.426, 0.0, 0.426, 0.0][i]
+            bone(mut v, mut ids, mut m, foot, foot + toe * (b.leg * 0.42) - vec3(0.0, thick * 0.4, 0.0), thick * 0.8, c.foot)
+        }
+    }
+}
+
+/// Height of the middle of the body above the feet when standing.
+pub fn stance(kind: i32) -> f32 {
+    let b = build(kind)
+    b.leg + 0.74 * b.trunk.z
+}
+
+pub fn draw(mut v: [f32], mut ids: [u32], mut m: Mesh, q: Pose, kind: i32, coat: i32, fine: bool) {
+    let b = build(kind)
+    let c = plumage(kind, coat)
+    body(mut v, mut ids, mut m, q, b, c, kind, fine)
+    wing(mut v, mut ids, mut m, q, b, c, kind, 1.0, fine)
+    wing(mut v, mut ids, mut m, q, b, c, kind, -1.0, fine)
+    tail(mut v, mut ids, mut m, q, b, c, fine)
+    if q.legs > 0.02 && fine && b.leg > 0.0 {
+        legs(mut v, mut ids, mut m, q, b, c)
+    }
+}

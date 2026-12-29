@@ -1,0 +1,375 @@
+//! What the audio engine is told. Nothing here makes a sound: events become
+//! cues at a place in the world, and once a frame the listener's situation
+//! is written to the stage. The engine decides how both sound from here.
+
+use cues.{
+    Cue,
+    CUE,
+    SELF,
+    STAGE,
+    EAR_X,
+    EAR_Y,
+    EAR_Z,
+    YAW,
+    STORM,
+    GUST,
+    WIND,
+    DAYLIGHT,
+    HOUR,
+    SHORE,
+    SHORE_X,
+    SHORE_Z,
+    BURIAL,
+    REALM,
+    BIOME,
+    CANOPY,
+    FIRE,
+    FIRE_X,
+    FIRE_Y,
+    FIRE_Z,
+    HEALTH,
+    EXERTION,
+    SUBMERGED,
+    THREAT,
+    AIRSPEED,
+    HEIGHT,
+    BREATH,
+    WANT,
+    STEP,
+    CHOP,
+    STONE,
+    SOIL,
+    CRAFT,
+    SELECT,
+    HANDLE,
+    SHALLOWS,
+    BOARD,
+    BRICK,
+    LANTERN,
+    SWING,
+    HINGE,
+    CRASH,
+    THUNDER,
+    MALLARD,
+}
+
+use sandbox.{Game, Tree, biome, fresh, ground, level}
+
+use crate.valley.{ramp}
+
+use crate.weather.{bolt, climate}
+
+/// A zeroed Sound is ready to use.
+pub struct Sound {
+    /// What happened since the engine last listened.
+    queue: [Cue; 96],
+    pending: usize,
+    pub stage: [f32; 130],
+    /// Steps taken, for the slow drift of a gait, and how far it had turned.
+    steps: i32,
+    gait: f32,
+    alarm: f32,
+    bolt: i32,
+    eye: vec3,
+}
+
+/// Report a sound at a place in the world. `emitter` is the row of a moving
+/// creature in the stage, or -1 for a fixed point. See the `cues` package.
+@no_alloc
+pub fn emit(mut s: Sound, id: i32, emitter: i32, at: vec3, gain: f32, size: f32, detail: f32) {
+    if s.pending < s.queue.len() {
+        s.queue[s.pending] = Cue { id, emitter, at, gain, size, detail }
+        s.pending += 1usize
+    }
+}
+
+fn ear(s: Sound) -> vec3 {
+    vec3(s.stage[EAR_X], s.stage[EAR_Y], s.stage[EAR_Z])
+}
+
+/// A point near the player: metres to the right, up and ahead of the eyes.
+fn beside(s: Sound, right: f32, up: f32, ahead: f32) -> vec3 {
+    let yaw = s.stage[YAW]
+    let c = yaw.cos()
+    let k = yaw.sin()
+    ear(s) + vec3(c * right + k * ahead, up, k * right - c * ahead)
+}
+
+/// Report one of the player's everyday sounds by its number. `item` is what
+/// was made, moved or set down.
+@no_alloc
+pub fn play(mut s: Sound, id: i32, item: i32) {
+    let at = match id {
+        SELECT => ear(s),
+        CRAFT | HANDLE => beside(s, 0.1, -0.6, 0.6),
+        _ => beside(s, 0.0, -0.5, 1.6),
+    }
+    emit(mut s, id, -1, at, 1.0, 1.0, item.to_f32())
+}
+
+/// Let a duck say how loud the animals are now.
+@no_alloc
+pub fn sample(mut s: Sound) {
+    let at = beside(s, 3.0, -1.0, 8.0)
+    emit(mut s, MALLARD, -1, at, 1.0, 1.0, 0.0)
+}
+
+/// A boot comes down on the right (1) or the left (-1), under `depth` metres
+/// of water. The right one carries a little more, and no gait stays even.
+@no_alloc
+pub fn tread(mut s: Sound, at: vec3, side: i32, effort: f32, surface: i32, depth: f32) {
+    s.steps = (s.steps + 1) % 4096
+    let n = s.steps.to_f32()
+    let drift = 0.5 * (sin(0.41 * n) + sin(0.27 * n + 1.3))
+    let boot = if surface == SHALLOWS {
+        max(0.05, depth)
+    } else {
+        1.0 + 0.04 * side.to_f32() + 0.01 * drift
+    }
+    emit(mut s, STEP, -1, at, effort * (1.0 + 0.09 * drift), boot, surface.to_f32())
+}
+
+/// A pick or a spear cuts through the air and arrives `seconds` from now.
+@no_alloc
+pub fn swing(mut s: Sound, seconds: f32, heft: f32) {
+    let from = beside(s, 0.6, -0.1, 0.5)
+    emit(mut s, SWING, SELF, from, 1.0, heft, seconds)
+}
+
+/// A tool strikes. Material numbers match the backpack. Stage 0 chips, 1
+/// breaks and 2 severs a trunk.
+@no_alloc
+pub fn strike_at(mut s: Sound, at: vec3, kind: i32, stage: i32) {
+    let id = match kind {
+        2 => CHOP,
+        3 => BOARD,
+        4 => STONE,
+        5 => SOIL,
+        6 => BRICK,
+        7 => LANTERN,
+        _ => {
+            return
+        },
+    }
+    let finish = if stage == 0 {
+        0.0
+    } else {
+        1.0
+    }
+    emit(mut s, id, -1, at, 1.0, 1.0, finish)
+}
+
+/// A severed tree leans, creaking, and lands `seconds` later.
+@no_alloc
+pub fn topple(mut s: Sound, at: vec3, height: f32, seconds: f32) {
+    emit(mut s, HINGE, -1, at + vec3(0.0, 0.2 * height, 0.0), 1.0, height / 13.0, seconds)
+}
+
+@no_alloc
+pub fn topple_end(mut s: Sound, at: vec3, height: f32) {
+    emit(mut s, CRASH, -1, at, 1.0, height / 13.0, 0.0)
+}
+
+/// Nearest hearth and how brightly it burns.
+@no_alloc
+pub fn set_fire(mut s: Sound, at: vec3, strength: f32) {
+    s.stage[FIRE] = clamp(strength, 0.0, 1.0)
+    s.stage[FIRE_X] = at.x
+    s.stage[FIRE_Y] = at.y
+    s.stage[FIRE_Z] = at.z
+}
+
+// How much of the sky the nearby crowns fill.
+fn canopy(p: vec2, trees: [Tree]) -> f32 {
+    let mut crowns = 0.0
+    for i in 0usize..trees.len() {
+        let t = trees[i]
+        let q = vec2(t.x, t.z) - p
+        let d = dot(q, q)
+        if d < 576.0 && !t.cut {
+            crowns += (1.0 - d / 576.0) * min(1.5, t.height * 0.08)
+        }
+    }
+    1.0 - exp(-crowns * 0.045)
+}
+
+/// The bearing of open water, as long as it is near.
+// Rings of soundings reach out until one falls in the lake or a tarn.
+fn shore(h: [f32], p: vec2) -> vec2 {
+    let mut nearest = 60.0
+    let mut toward = vec2(0.0)
+    for ring in 0usize..6usize {
+        let r = 1.5 + ring.to_f32() * ring.to_f32() * 1.9
+        for k in 0usize..8usize {
+            let a = 0.785398 * k.to_f32() + 0.4 * ring.to_f32()
+            if ground(h, p.x + r * a.cos(), p.y + r * a.sin()) < -0.05 {
+                nearest = min(nearest, r)
+                // The closest water decides. What lies behind it only leans.
+                toward = toward + vec2(a.cos(), a.sin()) * (1.0 / (r * r))
+            }
+        }
+    }
+    toward * (ramp(46.0, 2.0, nearest) / max(0.000001, toward.len()))
+}
+
+/// Write the listener's situation to the stage. Call once a frame, after
+/// the world has moved and before the engine listens.
+@no_alloc
+pub fn survey(mut s: Sound, g: Game, h: [f32], trees: [Tree], burial: f32, time: f32, date: f32, daylight: f32, dt: f32) {
+    let eye = g.eye
+    let floor = ground(h, eye.x, eye.z)
+    let cave = g.realm == 1
+    let sky = climate(time, date, g.realm, burial)
+    let travelled = (eye.xz - s.eye.xz).len()
+    let speed = if dt > 0.0 && travelled < 4.0 {
+        travelled / dt
+    } else {
+        0.0
+    }
+    let well = vec3(-137.0, 23.94, -151.0) - eye
+    let spring = well.len()
+    let home = g.region_x == 0 && g.region_z == 0 && g.realm == 0
+    let water = if home {
+        ramp(17.0, 7.0, spring)
+    } else {
+        0.0
+    }
+    s.eye = eye
+    s.stage[EAR_X] = eye.x
+    s.stage[EAR_Y] = eye.y
+    s.stage[EAR_Z] = eye.z
+    s.stage[YAW] = g.yaw
+    s.stage[STORM] = sky.storm
+    s.stage[GUST] = sky.gust
+    s.stage[WIND] = atan2(sky.wind.x, -sky.wind.y)
+    s.stage[DAYLIGHT] = daylight
+    s.stage[HOUR] = 24.0 * (date - date.floor())
+    let lake = shore(h, eye.xz) * (1.0 - burial)
+    let near = max(lake.len(), water)
+    let toward = if lake.len() > water {
+        lake / near
+    } else if water > 0.0 {
+        (well.xz + vec2(0.0001, 0.0)).normalize()
+    } else {
+        vec2(0.0)
+    }
+    s.stage[SHORE] = near
+    s.stage[SHORE_X] = toward.x
+    s.stage[SHORE_Z] = toward.y
+    s.stage[BURIAL] = if cave {
+        1.0
+    } else {
+        burial
+    }
+    s.stage[REALM] = g.realm.to_f32()
+    s.stage[BIOME] = biome(eye.xz + g.offset).to_f32()
+    s.stage[CANOPY] = canopy(eye.xz, trees)
+    s.stage[EXERTION] = g.exertion
+    s.stage[SUBMERGED] = g.submerged
+    s.stage[WANT] = 1.0 - g.breath
+    s.stage[AIRSPEED] = mix(s.stage[AIRSPEED], speed, min(1.0, dt * 12.0))
+    s.stage[HEIGHT] = if g.grounded || cave || burial > 0.0 {
+        1.68
+    } else {
+        max(0.0, eye.y - max(floor, level(g, h, eye)))
+    }
+    respire(mut s, g, dt)
+    storm(mut s, time, sky.storm)
+}
+
+// The ear and the view share one breath, from about fourteen a minute at
+// rest to forty when winded. A winded runner falls into step, four to a
+// breath. A diver holds a full chest and lets it go at the surface.
+fn respire(mut s: Sound, g: Game, dt: f32) {
+    let turned = (g.gait - s.gait) / 6.2831853
+    s.gait = g.gait
+    if s.stage[SUBMERGED] > 0.5 {
+        s.stage[BREATH] += (0.5 - s.stage[BREATH]) * min(1.0, 4.0 * dt)
+        return
+    }
+    let effort = max(max(g.exertion, 0.5 * s.stage[THREAT]), s.stage[WANT])
+    let running = g.grounded && s.stage[AIRSPEED] > 5.0 && g.exertion > 0.4
+    let taken = s.stage[BREATH] + if running {
+        0.5 * (turned - turned.floor())
+    } else {
+        dt * (0.23 + 0.45 * effort)
+    }
+    s.stage[BREATH] = taken - taken.floor()
+}
+
+/// Being hurt leaves the heart pounding for a while.
+@no_alloc
+pub fn suffer(mut s: Sound, health: f32, hurt: f32, menace: f32, dt: f32) {
+    s.alarm = max(hurt, s.alarm - dt * 0.11)
+    s.stage[HEALTH] = health
+    s.stage[THREAT] = max(s.alarm, menace)
+}
+
+// Every strike is announced once, at the moment of the flash. The engine
+// lets the sound travel.
+fn storm(mut s: Sound, time: f32, strength: f32) {
+    let strike = bolt(time)
+    if strike.id == s.bolt || strike.age < 0.0 {
+        return
+    }
+    s.bolt = strike.id
+    let power = ramp(0.46, 0.8, strength)
+    if power > 0.0 && strike.age < 1.0 {
+        let foot = ear(s) + vec3(strike.bearing.sin(), 0.0, -strike.bearing.cos()) * strike.distance
+        emit(mut s, THUNDER, -1, foot, power, 1.0, 0.0)
+    }
+}
+
+/// Copy the stage and every waiting cue into `out`, then forget the cues.
+/// Returns how many cues follow the stage.
+@no_alloc
+pub fn deliver(mut s: Sound, mut out: [f32]) -> i32 {
+    for i in 0usize..STAGE {
+        out[i] = s.stage[i]
+    }
+    for i in 0usize..s.pending {
+        let c = s.queue[i]
+        let row = [c.id.to_f32(), c.emitter.to_f32(), c.at.x, c.at.y, c.at.z, c.gain, c.size, c.detail]
+        for k in 0usize..CUE {
+            out[STAGE + i * CUE + k] = row[k]
+        }
+    }
+    let count = s.pending.to_i32()
+    s.pending = 0usize
+    count
+}
+
+test "a runner breathes once in four steps and a diver not at all" {
+    let mut s = Sound {
+        queue: [Cue { id: 0, emitter: 0, at: vec3(0.0), gain: 0.0, size: 0.0, detail: 0.0 }; 96],
+        pending: 0usize,
+        stage: [0.0; 130],
+        steps: 0,
+        gait: 0.0,
+        alarm: 0.0,
+        bolt: 0,
+        eye: vec3(0.0),
+    }
+    let mut g = fresh()
+    g.grounded = true
+    g.exertion = 1.0
+    s.stage[AIRSPEED] = 7.0
+    let mut breaths = 0
+    for i in 0..960 {
+        // Two steps to a turn and three steps a second.
+        g.gait = 6.2831853 * (i.to_f32() * 0.025 % 1.0)
+        let before = s.stage[BREATH]
+        respire(mut s, g, 1.0 / 60.0)
+        breaths += if s.stage[BREATH] < before {
+            1
+        } else {
+            0
+        }
+    }
+    assert breaths == 11 || breaths == 12
+    s.stage[SUBMERGED] = 1.0
+    for _ in 0..600 {
+        respire(mut s, g, 1.0 / 60.0)
+    }
+    assert abs(s.stage[BREATH] - 0.5) < 0.001
+}

@@ -1,0 +1,80 @@
+//! Cave spider: a wolf spider a metre long. Two body segments slung low
+//! between eight arched legs, the hind pair longest and the third shortest.
+
+use crate.{Plan, blank, zone, BONES, PROSOMA, ABDOMEN, LEGS, FANG_L, FANG_R, PALP_L, PALP_R}
+
+/// Bearing of each pair of legs from straight ahead, front to back.
+pub const SPREAD: [f32; 4] = [0.5, 1.05, 1.85, 2.55]
+
+/// Where the femur of each right leg turns in its trochanter.
+const HIP: [vec3; 4] = [vec3(0.29, 0.285, 0.112), vec3(0.205, 0.28, 0.152), vec3(0.105, 0.28, 0.158), vec3(0.012, 0.285, 0.13)]
+
+/// Femur, patella with tibia, metatarsus and tarsus of each pair.
+pub const LINK: [[f32; 4]; 4] = [[0.34, 0.42, 0.28, 0.15], [0.32, 0.38, 0.27, 0.14], [0.29, 0.33, 0.28, 0.13], [0.36, 0.42, 0.38, 0.15]]
+
+/// Slope of the resting tarsus.
+pub const TREAD: f32 = 0.52
+
+/// The four joints of a resting leg and the tip of its claws. Legs alternate
+/// left and right from front to back.
+pub fn limb(leg: usize) -> [vec3; 5] {
+    let i = leg / 2usize
+    let sign = (leg % 2usize).to_f32() * 2.0 - 1.0
+    let out = vec3(SPREAD[i].cos(), 0.0, SPREAD[i].sin() * sign)
+    let up = vec3(0.0, 1.0, 0.0)
+    let link = LINK[i]
+    let rise = [0.84, 0.84, 0.87, 0.79][i]
+    let fall = [0.7, 0.73, 0.79, 0.61][i]
+    let hip = HIP[i] * vec3(1.0, 1.0, sign)
+    let knee = hip + (out * rise.cos() + up * rise.sin()) * link[0]
+    let shin = knee + (out * fall.cos() - up * fall.sin()) * link[1]
+    // The metatarsus takes up whatever height is left above the ground.
+    let drop = shin.y - TREAD.sin() * link[3]
+    let heel = shin + out * sqrt(link[2] * link[2] - drop * drop) - up * drop
+    [hip, knee, shin, heel, heel + (out * TREAD.cos() - up * TREAD.sin()) * link[3]]
+}
+
+pub fn spider() -> Plan {
+    let mut p = blank()
+    p.joint[PROSOMA] = vec3(0.12, 0.31, 0.0)
+    p.joint[ABDOMEN] = vec3(-0.06, 0.315, 0.0)
+    p.parent[ABDOMEN] = 0
+    for i in 2usize..BONES {
+        p.parent[i] = 0
+        p.joint[i] = p.joint[PROSOMA]
+    }
+    for leg in 0usize..8usize {
+        let at = limb(leg)
+        let base = LEGS + leg * 4usize
+        for k in 0usize..4usize {
+            p.joint[base + k] = at[k]
+            if k > 0usize {
+                p.parent[base + k] = (base + k - 1usize).to_i32()
+            }
+        }
+    }
+    p.joint[FANG_L] = vec3(0.325, 0.31, -0.042)
+    p.joint[FANG_R] = vec3(0.325, 0.31, 0.042)
+    p.joint[PALP_L] = vec3(0.31, 0.275, -0.088)
+    p.joint[PALP_R] = vec3(0.31, 0.275, 0.088)
+    p.nose = vec3(0.39, 0.22, 0.0)
+    p.walk = 0.9
+    p.trot = 2.0
+    p.gallop = 4.4
+    p.height = 0.56
+    p.reach = 0.52
+    p.girth = 0.19
+    zone(mut p, PROSOMA, vec3(0.06, 0.32, 0.0), vec3(0.27, 0.33, 0.0), 0.13, 1.3)
+    zone(mut p, ABDOMEN, vec3(-0.46, 0.355, 0.0), vec3(-0.24, 0.345, 0.0), 0.18, 1.6)
+    p
+}
+
+test "every claw rests on the ground at the end of its links" {
+    for leg in 0usize..8usize {
+        let at = limb(leg)
+        assert abs(at[4].y) < 0.0001
+        for k in 0usize..4usize {
+            assert abs((at[k + 1usize] - at[k]).len() - LINK[leg / 2usize][k]) < 0.0001
+        }
+    }
+}

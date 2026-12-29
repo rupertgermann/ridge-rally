@@ -1,0 +1,462 @@
+//! North-up relief of the surface and a larger-scale survey of the caves.
+//! The underground slice uses the same density field as the player.
+
+use sandbox.{Game, Tree, biome, biome_name, region_center, ground}
+
+use crate.paint.{reserve, color, item, text, number, circle, line, rect, poly, WHITE, GOLD, INK}
+
+use crate.panels.{Hud, panel, navigate, hit, row, MUTED, TRAVEL}
+
+use crate.valley.{hash, ramp}
+
+use sandbox.volume.{natural, extent, density}
+
+use crate.shaft.{marker}
+
+use crate.frontier.{current, address, LAKE, title}
+
+fn tint(id: i32) -> vec3 {
+    match id {
+        1 => vec3(195.0, 137.0, 67.0),
+        2 => vec3(184.0, 205.0, 202.0),
+        3 => vec3(189.0, 111.0, 68.0),
+        4 => vec3(157.0, 171.0, 87.0),
+        5 => vec3(79.0, 128.0, 94.0),
+        _ => vec3(139.0, 157.0, 104.0),
+    }
+}
+
+fn rgba(rgb: vec3) -> u32 {
+    let r = clamp(rgb.x, 0.0, 255.0).trunc_i32().to_u32()
+    let g = clamp(rgb.y, 0.0, 255.0).trunc_i32().to_u32()
+    let b = clamp(rgb.z, 0.0, 255.0).trunc_i32().to_u32()
+    0xff000000u32 | b << 16u32 | g << 8u32 | r
+}
+
+fn paper(g: Game, h: [f32], x: usize, z: usize) -> vec3 {
+    let i = z * 385usize + x
+    let height = h[i]
+    let dx = h[i + 1usize] - height
+    let dz = h[i + 385usize] - height
+    let grain = 0.96 + 0.08 * hash(i.to_u32())
+    if height < 0.0 {
+        let shelf = ramp(-9.0, -0.12, height)
+        let foam = ramp(-0.52, 0.0, height)
+        return (vec3(27.0, 68.0, 80.0) + vec3(36.0, 70.0, 67.0) * shelf + vec3(65.0, 50.0, 43.0) * foam) * grain
+    }
+    let id = biome(g.offset + vec2(x.to_f32(), z.to_f32()) - vec2(192.0))
+    let sun = clamp((dx + dz) * 0.63, -0.44, 0.38)
+    let raised = 0.85 + 0.13 * ramp(0.0, 32.0, height)
+    let pale = ramp(2.2, 0.0, height)
+    let edge = floor(height * 0.2)
+    let contour = if edge != floor(h[i + 1usize] * 0.2) || edge != floor(h[i + 385usize] * 0.2) {
+        0.79
+    } else {
+        1.0
+    }
+    if g.realm == 1 {
+        let floor = vec3(168.0, 142.0, 111.0)
+        let rock = vec3(48.0, 55.0, 59.0)
+        return (floor + (rock - floor) * ramp(2.8, 7.5, height)) * ((sun + raised) * grain)
+    }
+    (tint(id) + vec3(41.0, 34.0, 20.0) * pale) * ((sun + raised) * contour * grain)
+}
+
+// A 192 m window follows the explorer in 16 m increments. Sample near
+// chest height so a sloping ceiling does not erase a usable passage.
+fn corner(g: Game) -> vec2 {
+    let x = floor((g.eye.x + 8.0) / 16.0)
+    let z = floor((g.eye.z + 8.0) / 16.0)
+    vec2(clamp(x, -6.0, 6.0), clamp(z, -6.0, 6.0)) * 16.0 - vec2(96.0)
+}
+
+fn level(g: Game) -> f32 {
+    floor((g.eye.y - 0.78) * 2.0 + 0.5) * 0.5
+}
+
+fn survey(g: Game, h: [f32], mut pixels: [u32]) {
+    let start = corner(g)
+    let y = level(g)
+    for n in 0usize..147456usize {
+        let p = start + vec2((n % 384usize).to_f32(), (n / 384usize).to_f32()) * 0.5
+        let x = min(383.0, p.x + 192.5).trunc_i32().to_usize()
+        let z = min(383.0, p.y + 192.5).trunc_i32().to_usize()
+        let i = x + 385usize * z
+        let gap = extent(g.cuts, h, i)
+        let grain = 0.95 + 0.10 * hash(n.to_u32())
+        let span = gap.y - gap.x
+        if span <= 0.0 {
+            let height = h[i]
+            let contour = if floor(height * 0.125) != floor(h[i + 1usize] * 0.125) || floor(height * 0.125) != floor(h[i + 385usize] * 0.125) {
+                1.36
+            } else {
+                1.0
+            }
+            pixels[n] = rgba(vec3(17.0, 25.0, 32.0) * (grain * contour))
+            continue
+        }
+        // Shade from the cave floor itself. Empty columns cast a short
+        // shadow along the south and east sides of a chamber.
+        let east = extent(g.cuts, h, i + 1usize)
+        let south = extent(g.cuts, h, i + 385usize)
+        let shade = clamp((gap.x * 2.0 - east.x - south.x) * 0.17, -0.34, 0.24)
+        let relief = grain + shade
+        let distance = density(g.cuts, h, vec3(p.x, y, p.y))
+        if distance > 0.0 && ground(h, p.x, p.y) > y {
+            // The density also includes outdoor air. Only the player's
+            // own extensions beyond the natural span are painted amber.
+            let original = natural(h, i)
+            let dug = y > original.y && gap.y > original.y || y < original.x && gap.x < original.x
+            let rim = ramp(0.85, 0.0, distance)
+            let color = if dug {
+                vec3(243.0, 181.0, 87.0)
+            } else {
+                vec3(69.0, 152.0, 145.0) + vec3(47.0, 62.0, 50.0) * ramp(1.0, 11.0, span)
+            }
+            pixels[n] = rgba((color + vec3(52.0, 34.0, 29.0) * rim) * relief)
+        } else {
+            let thickness = ramp(0.0, 12.0, span)
+            let gap_color = vec3(56.0, 76.0, 93.0) + vec3(44.0, 52.0, 55.0) * thickness
+            pixels[n] = rgba(gap_color * relief)
+        }
+    }
+    for i in 0usize..g.count.to_usize() {
+        let b = g.blocks[i]
+        let p = (vec2(b.x.to_f32(), b.z.to_f32()) - start) * 2.0
+        if p.x >= 0.0 && p.y >= 0.0 && p.x < 383.0 && p.y < 383.0 && abs(b.y.to_f32() + 0.5 - y) < 2.5 && ground(h, b.x.to_f32() + 0.5, b.z.to_f32() + 0.5) > y {
+            let k = p.y.trunc_i32().to_usize() * 384usize + p.x.trunc_i32().to_usize()
+            let ink = rgba(vec3(255.0, 239.0, 186.0))
+            pixels[k] = ink
+            pixels[k + 1usize] = ink
+            pixels[k + 384usize] = ink
+            pixels[k + 385usize] = ink
+        }
+    }
+}
+
+pub fn relief(g: Game, h: [f32], trees: [Tree], mut pixels: [u32]) {
+    if g.depth > 1.0 {
+        survey(g, h, mut pixels)
+        return
+    }
+    for z in 0usize..384usize {
+        for x in 0usize..384usize {
+            pixels[z * 384usize + x] = rgba(paper(g, h, x, z))
+        }
+    }
+    for i in 0usize..trees.len() {
+        let t = trees[i]
+        if t.cut || t.height < 0.5 || max(abs(t.x), abs(t.z)) >= 191.0 {
+            continue
+        }
+        let x = (t.x + 192.0).trunc_i32().to_usize()
+        let z = (t.z + 192.0).trunc_i32().to_usize()
+        if h[z * 385usize + x] < 0.0 {
+            continue
+        }
+        let k = z * 384usize + x
+        let ink = tint(biome(g.offset + vec2(t.x, t.z)))
+        pixels[k] = rgba(ink * 0.53)
+        pixels[k + 384usize] = rgba(ink * 0.73)
+        pixels[k - 384usize] = rgba(ink * 1.11)
+    }
+    for i in 0usize..g.count.to_usize() {
+        let b = g.blocks[i]
+        if b.x >= -192 && b.z >= -192 && b.x < 192 && b.z < 192 {
+            let k = ((b.z + 192) * 384 + b.x + 192).to_usize()
+            pixels[k] = rgba(vec3(255.0, 214.0, 123.0))
+        }
+    }
+}
+
+fn chart(mut q: [f32], g: Game, x: f32, y: f32, size: f32) {
+    let i = reserve(mut q, 7, 7usize)
+    color(mut q, i, WHITE, 1.0)
+    q[i + 2usize] = x
+    q[i + 3usize] = y
+    q[i + 4usize] = size
+    q[i + 5usize] = size
+    q[i + 6usize] = g.revision.to_f32()
+    if g.depth > 1.0 {
+        // Negative keys separate the underground raster from the surface.
+        let origin = corner(g) + vec2(192.0)
+        let tile = (origin.x + origin.y * 13.0) / 16.0
+        let slice = ((level(g) + 400.0) * 2.0 + tile * 1601.0).trunc_i32().to_u32()
+        let key = g.revision.to_u32().wrapping_mul(0x9e3779b9u32) ^ slice
+        q[i + 6usize] = -2.0 - (key & 8388607u32).to_f32()
+    }
+    for j in 1usize..4usize {
+        let u = j.to_f32() * size * 0.25
+        line(mut q, x + u, y, x + u, y + size, 1.0, WHITE, 0.14)
+        line(mut q, x, y + u, x + size, y + u, 1.0, WHITE, 0.14)
+    }
+    rect(mut q, x, y, size, size, 0.0, WHITE, 0.25, 1.0)
+    text(mut q, x + size - 19.0, y + 17.0, 12.0, 720, 0, WHITE, "N")
+    poly(mut q, x + size - 19.0, y + 25.0, 1.0, WHITE, [0, 0, 5, 14, 0, 10, -5, 14])
+}
+
+fn pin(mut q: [f32], x: f32, y: f32, id: i32, active: bool, hot: bool) {
+    let ink = if hot || active {
+        GOLD
+    } else {
+        WHITE
+    }
+    circle(mut q, x, y, 13.0, 0.0, INK, 0.89)
+    circle(mut q, x, y, 11.4, 1.5, ink, 1.0)
+    number(mut q, x, y, 13.0, 0, ink, id + 1, 1usize)
+}
+
+fn bearing(mut q: [f32], g: Game, x: f32, y: f32, size: f32) {
+    let mut v = vec2(x, y) + (g.eye.xz + vec2(192.0)) * (size / 384.0)
+    if g.depth > 1.0 {
+        let start = corner(g)
+        v = vec2(x, y) + (g.eye.xz - start) * (size / 192.0)
+        let adit = (marker() - start) / 192.0
+        if address(current(g)) == LAKE && adit.x > 0.045 && adit.x < 0.94 && adit.y > 0.04 && adit.y < 0.91 {
+            let door = vec2(x, y) + adit * size
+            circle(mut q, door.x, door.y, 8.0, 0.0, INK, 0.94)
+            line(mut q, door.x - 3.0, door.y + 3.0, door.x - 3.0, door.y - 3.0, 1.6, WHITE, 1.0)
+            line(mut q, door.x + 3.0, door.y + 3.0, door.x + 3.0, door.y - 3.0, 1.6, WHITE, 1.0)
+            line(mut q, door.x - 4.0, door.y - 3.0, door.x + 4.0, door.y - 3.0, 1.6, WHITE, 1.0)
+            if (abs(door.y - v.y) > 17.0 || (door - v).len() > 48.0) && door.x < x + size - 47.0 {
+                rect(mut q, door.x + 6.0, door.y - 8.0, 30.0, 16.0, 5.0, INK, 0.94, 0.0)
+                text(mut q, door.x + 10.0, door.y, 11.0, 620, -1, WHITE, "Exit")
+            }
+        }
+        if size >= 235.0 {
+            let cy = if v.y > y + size - 40.0 {
+                y + 18.0
+            } else {
+                y + size - 18.0
+            }
+            rect(mut q, x + 7.0, cy - 11.0, 214.0, 22.0, 6.0, INK, 0.91, 0.0)
+            circle(mut q, x + 18.0, cy, 3.5, 0.0, 0x74d5c4, 1.0)
+            text(mut q, x + 27.0, cy, 11.0, 600, -1, WHITE, "This level")
+            circle(mut q, x + 91.0, cy, 3.5, 0.0, 0xeeb55a, 1.0)
+            text(mut q, x + 99.0, cy, 11.0, 600, -1, WHITE, "Dug")
+            circle(mut q, x + 136.0, cy, 3.5, 0.0, 0x6d8694, 1.0)
+            text(mut q, x + 144.0, cy, 11.0, 600, -1, WHITE, "Other levels")
+        }
+    }
+    let aim = v + vec2(g.yaw.sin(), -g.yaw.cos()) * 19.0
+    line(mut q, v.x, v.y, aim.x, aim.y, 6.0, INK, 0.75)
+    line(mut q, v.x, v.y, aim.x, aim.y, 3.0, GOLD, 1.0)
+    circle(mut q, v.x, v.y, 5.8, 0.0, INK, 1.0)
+    circle(mut q, v.x, v.y, 3.8, 0.0, GOLD, 1.0)
+}
+
+fn destination(mut p: Hud, mut q: [f32], id: i32, active: bool, map: vec3, box: vec4, keys: [f32]) {
+    let x = box.x
+    let w = box.z
+    let h = box.w
+    let cy = box.y + h * 0.5
+    let point = map.xy + (region_center(id) + vec2(192.0)) * (map.z / 384.0)
+    let command = TRAVEL + id
+    let hover = map.z > 0.0 && hit(mut p, command, point.x - 17.0, point.y - 17.0, 34.0, 34.0)
+    let on = row(mut p, mut q, command, id + 1, x, box.y, w, h) || hover
+    if keys[177usize + id.to_usize()] > 0.0 {
+        p.command = command
+    }
+    let detail = match id {
+        1 => "Autumn grove · Resin",
+        2 => "Snowfields · Iron ore",
+        3 => "Badlands · Iron ore",
+        4 => "Meadow · Fibre",
+        5 => "Marsh · Fibre, resin",
+        _ => "Home · Timber, stone",
+    }
+    let full = w > 202.0 && h > 44.0
+    let ink = if active || on {
+        GOLD
+    } else {
+        WHITE
+    }
+    if active {
+        rect(mut q, x, box.y, w, h, 9.0, GOLD, 0.58, 1.0)
+    }
+    if map.z > 0.0 {
+        pin(mut q, point.x, point.y, id, active, on)
+    }
+    if w > 150.0 {
+        pin(mut q, x + 23.0, cy, id, active, on)
+    } else {
+        number(mut q, x + 13.0, cy, 13.0, 0, GOLD, id + 1, 1usize)
+    }
+    let u = x + if w > 150.0 {
+        44.0
+    } else {
+        26.0
+    }
+    text(mut q, u, cy - if full {
+        9.0
+    } else {
+        0.0
+    }, if w > 159.0 {
+        14.0
+    } else {
+        12.0
+    }, 650, -1, ink, biome_name(id))
+    if full {
+        text(mut q, u, cy + 10.0, 12.0, 500, -1, MUTED, detail)
+    }
+    if w >= 160.0 {
+        let resource = match id {
+            1 => 14,
+            2 => 15,
+            3 => 15,
+            4 => 13,
+            5 => 14,
+            _ => 2,
+        }
+        item(mut q, resource, x + w - 23.0, cy, min(h - 6.0, 26.0))
+    }
+}
+
+pub fn atlas(mut p: Hud, mut q: [f32], g: Game, keys: [f32]) {
+    navigate(mut p, keys, 9)
+    let wide = p.w > 597.0
+    let width = clamp(p.w - 24.0, 276.0, if wide {
+        773.0
+    } else {
+        471.0
+    })
+    let height = clamp(p.h - 16.0, 288.0, if wide {
+        585.0
+    } else {
+        width + 312.0
+    })
+    let below = g.depth > 1.0
+    let home = address(current(g)) == LAKE && !below
+    let area = panel(mut p, mut q, width, height, if below {
+        "Deepvault"
+    } else if home {
+        "World map"
+    } else if g.realm == 0 && width < 355.0 {
+        "Wilds"
+    } else {
+        title(g)
+    })
+    if below {
+        let right = area.x + area.z - 40.0
+        number(mut q, right - 53.0, area.y, 13.0, 1, GOLD, (g.depth + 0.5).trunc_i32(), 1usize)
+        text(mut q, right, area.y, 12.0, 600, 1, MUTED, "m down")
+    } else if g.realm == 0 && !home {
+        let right = area.x + area.z - 39.0
+        let longest = max(abs(g.region_x.to_f32()), abs(g.region_z.to_f32()))
+        let mut span = 15.0
+        let mut digits = longest
+        while digits >= 10.0 {
+            digits *= 0.1
+            span += 8.5
+        }
+        if area.z >= 223.0 + 2.0 * span {
+            text(mut q, right - span * 2.0 - 39.0, area.y, 12.0, 600, 1, MUTED, "X")
+            number(mut q, right - span - 34.0, area.y, 13.0, 1, GOLD, g.region_x, 1usize)
+            text(mut q, right - span - 5.0, area.y, 12.0, 600, 1, MUTED, "Z")
+            number(mut q, right, area.y, 13.0, 1, WHITE, g.region_z, 1usize)
+        } else {
+            text(mut q, right - span - 5.0, area.y - 8.0, 12.0, 600, 1, MUTED, "X")
+            number(mut q, right, area.y - 8.0, 13.0, 1, GOLD, g.region_x, 1usize)
+            text(mut q, right - span - 5.0, area.y + 8.0, 12.0, 600, 1, MUTED, "Z")
+            number(mut q, right, area.y + 8.0, 13.0, 1, WHITE, g.region_z, 1usize)
+        }
+    }
+    let start = area.y + if height < 430.0 {
+        20.0
+    } else {
+        36.0
+    }
+    let h = area.w - start - 52.0
+    let extent = if wide {
+        min(area.z * 0.588, h)
+    } else {
+        min(area.z, max(0.0, h - 163.0))
+    }
+    let x = area.x + if wide {
+        0.0
+    } else {
+        (area.z - extent) * 0.5
+    }
+    let y = start + if wide {
+        (h - extent) * 0.5
+    } else {
+        0.0
+    }
+    if extent > 0.0 {
+        chart(mut q, g, x, y, extent)
+    }
+    let list = if wide {
+        x + extent + 16.0
+    } else {
+        area.x
+    }
+    let top = if wide {
+        y
+    } else {
+        y + extent + 12.0
+    }
+    let step = if wide {
+        (extent + 5.0) / 6.0
+    } else {
+        (h - extent - 7.0) / 3.0
+    }
+    let w = if wide {
+        area.x + area.z - list
+    } else {
+        (area.z - 5.0) * 0.5
+    }
+    let current = biome(g.eye.xz)
+    for i in 0usize..6usize {
+        let u = if wide {
+            list
+        } else {
+            list + (i % 2usize).to_f32() * (w + 5.0)
+        }
+        let v = top + if wide {
+            i.to_f32()
+        } else {
+            (i / 2usize).to_f32()
+        } * step
+        destination(mut p, mut q, i.to_i32(), home && i.to_i32() == current, vec3(x, y, if home {
+            extent
+        } else {
+            0.0
+        }), vec4(u, v, w, step - 5.0), keys)
+    }
+    if extent > 0.0 {
+        bearing(mut q, g, x, y, extent)
+    }
+    let stride = (area.z + 6.0) / 3.0
+    for j in 0usize..3usize {
+        let k = j.to_i32()
+        let left = area.x + j.to_f32() * stride
+        let cy = area.w - 20.0
+        let cmd = TRAVEL + 6 + k
+        let hot = row(mut p, mut q, cmd, 7 + k, left, cy - 20.0, stride - 6.0, 40.0)
+        if keys[183usize + j] > 0.0 {
+            p.command = cmd
+        }
+        let label = if stride < 143.0 {
+            match k {
+                0 => "7  Caves",
+                1 => "8  Veil",
+                _ => "9  Wilds",
+            }
+        } else {
+            match k {
+                0 => "7   Deepvault",
+                1 => "8   The Veil",
+                _ => if g.offset == vec2(0.0) {
+                    "9   Backcountry"
+                } else {
+                    "9   Scout ahead"
+                },
+            }
+        }
+        text(mut q, left + (stride - 6.0) * 0.5, cy, 13.0, 640, 0, if hot {
+            GOLD
+        } else {
+            WHITE
+        }, label)
+    }
+}

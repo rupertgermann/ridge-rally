@@ -1,0 +1,145 @@
+//! The wake behind every body in the water. A few numbers describe each, and
+//! the lake shader draws the waves that a ship so wide and so fast leaves.
+
+use crate.valley.{ramp}
+
+/// Wakes that are drawn, matched by `swimmers` in shaders/light.
+const DRAWN: usize = 8
+
+/// Farther off, the waves are finer than a pixel.
+const SIGHT: f32 = 70.0
+
+/// Metres of its path that a wake follows, and metres that it shows at most.
+const MEMORY: f32 = 3.0
+
+const TAIL: f32 = 20.0
+
+/// A body as the water feels it.
+@copy
+pub struct Swimmer {
+    pub at: vec2,
+    pub dir: vec2,
+    pub speed: f32,
+    /// Half the width of what parts the surface, or 0 out of the water.
+    pub beam: f32,
+}
+
+@copy
+struct Wake {
+    body: Swimmer,
+    /// How sharply the path curves, in radians a metre.
+    bend: f32,
+    /// Metres of water parted lately. They dwindle while the body rests.
+    run: f32,
+}
+
+pub struct Wakes {
+    // One for each row of the herd, then one for each duck.
+    behind: [Wake; 29],
+}
+
+pub fn calm(mut w: Wakes) {
+    for i in 0usize..w.behind.len() {
+        w.behind[i].run = 0.0
+    }
+}
+
+/// Follow a body for one step. Ashore, its last wake dies down where it was.
+pub fn tow(mut w: Wakes, i: usize, b: Swimmer, dt: f32) {
+    let old = w.behind[i]
+    let afloat = b.beam > 0.0
+    let rest = if afloat {
+        ramp(0.26, 0.1, b.speed)
+    } else {
+        1.0
+    }
+    let left = old.run * exp(-1.1 * rest * dt)
+    if !afloat {
+        w.behind[i].run = left
+        return
+    }
+    let way = b.speed * dt
+    if (b.at - old.body.at).len() > 2.0 {
+        w.behind[i] = Wake { body: b, bend: 0.0, run: way }
+        return
+    }
+    let from = old.body.dir
+    let turn = atan2(from.x * b.dir.y - from.y * b.dir.x, dot(from, b.dir))
+    w.behind[i] = Wake {
+        body: Swimmer {
+            speed: mix(old.body.speed, b.speed, min(1.0, 1.6 * dt)),
+            beam: mix(old.body.beam, b.beam, min(1.0, 2.0 * dt)),
+            ..b,
+        },
+        bend: old.bend + (turn - old.bend * way) / MEMORY,
+        run: min(TAIL, left + way),
+    }
+}
+
+/// The nearest wakes in two rows each: place and heading, then speed, half
+/// width, bend and length.
+pub fn nearest(w: Wakes, eye: vec2) -> [vec4; 16] {
+    let mut rows = [vec4(0.0); 16]
+    let mut ranges = [SIGHT; 8]
+    for i in 0usize..w.behind.len() {
+        let b = w.behind[i].body
+        let far = (b.at - eye).len()
+        if w.behind[i].run < 0.05 || far >= ranges[DRAWN - 1usize] {
+            continue
+        }
+        let mut k = DRAWN - 1usize
+        while k > 0usize && far < ranges[k - 1usize] {
+            ranges[k] = ranges[k - 1usize]
+            rows[k * 2usize] = rows[k * 2usize - 2usize]
+            rows[k * 2usize + 1usize] = rows[k * 2usize - 1usize]
+            k -= 1usize
+        }
+        ranges[k] = far
+        rows[k * 2usize] = vec4(b.at, b.dir)
+        rows[k * 2usize + 1usize] = vec4(b.speed, b.beam, w.behind[i].bend, w.behind[i].run)
+    }
+    rows
+}
+
+fn still() -> Wakes {
+    let body = Swimmer { at: vec2(0.0), dir: vec2(1.0, 0.0), speed: 0.0, beam: 0.0 }
+    Wakes { behind: [Wake { body, bend: 0.0, run: 0.0 }; 29] }
+}
+
+test "a wake grows behind a swimmer, follows its bend and dies down ashore" {
+    let mut w = still()
+    let dt = 0.02
+    // Round a circle of five metres.
+    for k in 0..400 {
+        let angle = 0.2 * dt * k.to_f32()
+        let dir = vec2(-angle.sin(), angle.cos())
+        tow(mut w, 3usize, Swimmer {
+            at: vec2(angle.cos(), angle.sin()) * 5.0,
+            dir,
+            speed: 1.0,
+            beam: 0.3,
+        }, dt)
+    }
+    let wake = nearest(w, vec2(0.0))[1]
+    assert abs(wake.x - 1.0) < 0.01 && abs(wake.y - 0.3) < 0.01
+    assert abs(wake.z - 0.2) < 0.03 && abs(wake.w - 8.0) < 0.1
+    let ashore = Swimmer { beam: 0.0, ..w.behind[3].body }
+    tow(mut w, 3usize, ashore, dt)
+    assert nearest(w, vec2(0.0))[1].w > 7.0
+    for _ in 0..300 {
+        tow(mut w, 3usize, ashore, dt)
+    }
+    assert nearest(w, vec2(0.0))[1].w == 0.0
+}
+
+test "the nearest wakes come first and no more than fit" {
+    let mut w = still()
+    for i in 0usize..12usize {
+        let at = vec2(30.0 - 2.0 * i.to_f32(), 0.0)
+        tow(mut w, i, Swimmer { at, dir: vec2(1.0, 0.0), speed: 1.0, beam: 0.3 }, 0.1)
+    }
+    let rows = nearest(w, vec2(0.0))
+    for k in 0usize..DRAWN {
+        assert abs(rows[k * 2usize].x - 8.0 - 2.0 * k.to_f32()) < 0.001
+    }
+}

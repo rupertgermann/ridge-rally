@@ -1,0 +1,1108 @@
+//! What a body does besides getting about. Every act is a pose to aim for at
+//! each moment. The rig eases toward it from wherever it was, so any act can
+//! follow any other.
+
+use anatomy.{
+    Plan,
+    STAG,
+    HIND,
+    CALF,
+    WOLF,
+    BOAR,
+    BEAR,
+    FOX,
+    HARE,
+    CHEST,
+    NECK,
+    NAPE,
+    POLL,
+    HEAD,
+    PELVIS,
+    LIMBS,
+    UPPER,
+}
+
+use crate.{
+    Drive,
+    STAND,
+    GRAZE,
+    DRINK,
+    REST,
+    SLEEP,
+    WATCH,
+    CALL,
+    SCRATCH,
+    SHAKE,
+    ROOT,
+    STALK,
+    THREAT,
+    STRIKE,
+    REAR,
+    FLINCH,
+    FEED,
+    SWIM,
+    DEAD,
+}
+
+use crate.frame.{ramp, swell, wave, chance, event, drift}
+
+use crate.neck.{BACK, breathe, nose}
+
+use crate.nature.{Nature}
+
+/// Share of a swimmer's height that hangs below the surface: its withers are
+/// just awash.
+pub const DRAUGHT: f32 = 0.97
+
+/// Departures from the resting body. Lengths are shares of the height at the
+/// withers and angles are in radians.
+@copy
+pub struct Pose {
+    /// Height of the shoulders and the hips, and the trunk's drift forward
+    /// and to the right over the feet.
+    pub fore: f32,
+    pub hind: f32,
+    pub shift: f32,
+    pub sway: f32,
+    /// Trunk raised about the hips, rolled to the right, hunched and bent to
+    /// the right.
+    pub rear: f32,
+    pub roll: f32,
+    pub arch: f32,
+    pub bend: f32,
+    /// Lift of the neck and of the face, turn of the head to the right and
+    /// its tilt.
+    pub neck: f32,
+    pub nod: f32,
+    pub turn: f32,
+    pub tilt: f32,
+    /// How firmly the mouth is held to the ground, and how high above it.
+    pub muzzle: f32,
+    pub offer: f32,
+    pub gape: f32,
+    pub grind: f32,
+    /// Ears laid back, or pricked when negative.
+    pub ears: f32,
+    pub lids: f32,
+    pub tail: f32,
+    pub curl: f32,
+    pub wag: f32,
+    /// How much of a shake runs through the body.
+    pub shake: f32,
+    /// How far the muscles have let go.
+    pub limp: f32,
+}
+
+/// What a leg does instead of standing.
+@copy
+pub struct Limb {
+    /// Departure of the foot from its place beneath the trunk, in heights.
+    pub reach: vec3,
+    /// Off the ground.
+    pub held: bool,
+    /// Pitch of the toes, extra fold of the knee and lift of the heel.
+    pub bend: vec3,
+    /// How far the leg has given up reaching for its foot, and the way its
+    /// links lie when it has, in the frame of the trunk.
+    pub slack: f32,
+    pub lie: [vec3; 4],
+}
+
+pub const FREE: Limb = Limb {
+    reach: vec3(0.0),
+    held: false,
+    bend: vec3(0.0),
+    slack: 0.0,
+    lie: [vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0)],
+}
+
+/// What an act can see.
+@copy
+pub struct Scene {
+    pub d: Drive,
+    pub n: Nature,
+    pub age: f32,
+    /// 0 on its feet, 1 lying at rest.
+    pub down: f32,
+    /// How high shoulders and hips are carried at this moment, as in `Pose`.
+    pub low: vec2,
+    /// The side this animal favours, -1 or 1.
+    pub side: f32,
+    /// Height at the withers in metres.
+    pub size: f32,
+    /// The last blow, along the body and to its right.
+    pub blow: vec2,
+    /// How much of the weight the water carries.
+    pub afloat: f32,
+}
+
+// Folded beneath a kneeling animal, stretched before a sphinx, drawn in under
+// the chest of a curled one, tucked at the flank, stiff in death, dangling
+// before an animal on its hind legs, and raised to wash its face.
+const KNELT: [vec3; 4] = [vec3(-0.9, -0.4, 0.1), vec3(1.0, -0.05, 0.0), vec3(-1.0, -0.02, -0.05), vec3(-1.0, 0.0, 0.0)]
+
+const KNEELING: [vec3; 4] = [vec3(-0.65, -0.75, 0.05), vec3(0.15, -1.0, 0.0), vec3(-1.0, -0.12, 0.0), vec3(-1.0, 0.1, 0.0)]
+
+const SPHINX: [vec3; 4] = [vec3(-0.75, -0.65, 0.1), vec3(1.0, -0.3, -0.05), vec3(1.0, -0.15, -0.03), vec3(1.0, 0.0, 0.0)]
+
+const CURLED: [vec3; 4] = [vec3(-0.9, -0.4, 0.1), vec3(1.0, -0.05, -0.1), vec3(-0.5, -0.05, -0.85), vec3(-0.7, 0.0, -0.7)]
+
+const TUCKED: [vec3; 4] = [vec3(0.85, -0.3, 0.42), vec3(-1.0, -0.25, 0.1), vec3(1.0, -0.05, 0.1), vec3(1.0, -0.1, 0.0)]
+
+const STIFF_FORE: [vec3; 4] = [vec3(-0.3, -0.95, 0.0), vec3(0.4, -0.92, 0.0), vec3(-0.1, -1.0, 0.0), vec3(0.2, -1.0, 0.0)]
+
+const STIFF_HIND: [vec3; 4] = [vec3(0.45, -0.9, 0.05), vec3(-0.6, -0.8, 0.0), vec3(-0.05, -1.0, 0.0), vec3(0.3, -0.95, 0.0)]
+
+const DANGLING: [vec3; 4] = [vec3(-0.6, -0.8, 0.1), vec3(-0.1, -1.0, -0.12), vec3(-0.6, -0.8, -0.05), vec3(-0.9, -0.45, 0.0)]
+
+const PRANCING: [vec3; 4] = [vec3(-0.25, -0.97, 0.05), vec3(0.75, -0.65, 0.0), vec3(-0.75, -0.65, 0.0), vec3(-0.95, -0.3, 0.0)]
+
+const WASHING: [vec3; 4] = [vec3(-0.25, -0.97, 0.1), vec3(0.95, 0.1, -0.2), vec3(0.8, 0.55, -0.15), vec3(0.8, 0.55, 0.0)]
+
+fn deer(form: i32) -> bool {
+    form == STAG || form == HIND || form == CALF
+}
+
+/// How quickly a body takes up an act, in radians per second.
+pub fn haste(act: i32, size: f32) -> f32 {
+    let rate = match act {
+        GRAZE | DRINK | SLEEP => 3.4,
+        WATCH => 9.0,
+        SCRATCH | ROOT | REAR | FEED => 8.0,
+        SHAKE | THREAT => 10.0,
+        STRIKE => 22.0,
+        FLINCH => 28.0,
+        DEAD => 30.0,
+        _ => 5.0,
+    }
+    rate * clamp(1.0 / size.sqrt().sqrt(), 0.95, 1.5)
+}
+
+/// Progress through an act with a beginning and an end. The easing lags, so
+/// aim ahead of the clock. An act without an end is held at its height.
+fn progress(s: Scene, usual: f32) -> f32 {
+    let t = s.d.clock + 2.0 / haste(s.d.act, s.size)
+    if s.d.span > 0.0 {
+        t / s.d.span
+    } else {
+        min(t / usual, 0.5)
+    }
+}
+
+/// Lowest point of the flesh on a bone at rest, as a share of the height.
+fn clearance(p: Plan, bone: usize, lying: bool) -> f32 {
+    for i in 0usize..p.zone_count {
+        let z = p.zones[i]
+        if z.bone == bone {
+            let thick = if lying {
+                0.9 * p.girth
+            } else {
+                z.radius
+            }
+            return ((z.a.y + z.b.y) * 0.5 - thick) / p.height
+        }
+    }
+    0.5
+}
+
+/// How far the shoulders must come down for the mouth to reach the ground.
+fn stoop(p: Plan, nod: f32) -> f32 {
+    let neck = (p.joint[NAPE] - p.joint[NECK]).len() * 0.8 + (p.joint[POLL] - p.joint[NAPE]).len() + (p.joint[HEAD] - p.joint[POLL]).len()
+    let face = p.nose - p.joint[HEAD]
+    let chin = face.x * nod.sin() + face.y * nod.cos()
+    clamp((p.joint[NECK].y + chin - 0.94 * neck) / p.height + 0.02, 0.0, 0.32)
+}
+
+/// The body at ease, or getting about, as mood and health allow.
+fn bearing(s: Scene, p: Plan) -> Pose {
+    let d = s.d
+    let n = s.n
+    let swift = ramp(0.3, 1.0, d.speed / p.gallop)
+    let going = ramp(0.02, 0.12, d.speed / p.gallop)
+    let idle = (1.0 - going) * (1.0 - d.heed)
+    let weak = ramp(0.75, 0.2, d.vigor)
+    let own = chance(d.seed ^ 91u32) - 0.5
+    let breath = d.winded * wave(s.age * 1.7)
+    let flick = event(s.age, 5.0, 0.55, d.seed ^ 9u32)
+    let twitch = if flick < 0.0 {
+        0.0
+    } else {
+        swell(0.0, 0.2, 0.6, 1.0, flick) * wave(flick * 3.0)
+    }
+    let mood = mix(n.ease + 0.1 * own, n.run, swift)
+    Pose {
+        fore: -0.02 * weak,
+        hind: -0.03 * weak,
+        shift: 0.0,
+        sway: 0.016 * drift(s.age, 5.3, d.seed ^ 3u32) * (1.0 - going),
+        rear: 0.0,
+        roll: 0.02 * drift(s.age, 5.3, d.seed ^ 3u32) * (1.0 - going),
+        arch: 0.06 * weak,
+        bend: 0.0,
+        neck: 0.12 * own + 0.07 * drift(s.age, 4.1, d.seed ^ 5u32) * idle - n.low * going - n.reach * swift - 0.35 * weak + 0.14 * d.fear * (1.0 - swift),
+        nod: 0.06 * drift(s.age, 2.9, d.seed ^ 7u32) * idle + 0.3 * n.reach * swift - 0.1 * weak + 0.03 * breath,
+        turn: 0.5 * drift(s.age, 3.7, d.seed) * idle,
+        tilt: 0.0,
+        muzzle: 0.0,
+        offer: 0.0,
+        gape: n.pant * d.winded * (0.85 + 0.15 * breath),
+        grind: 0.0,
+        ears: max(max(0.85 * swift * d.fear, 0.5 * d.anger), 0.35 * weak) + 0.3 * swift - 0.12 * d.heed * (1.0 - swift),
+        lids: 0.12 * weak,
+        tail: mix(mix(mood, n.proud, d.anger), n.alarm, d.fear) - 0.2 * weak,
+        curl: 0.0,
+        wag: 0.12 * drift(s.age, 2.1, d.seed ^ 11u32) + 0.5 * twitch,
+        shake: 0.0,
+        limp: 0.0,
+    }
+}
+
+/// Heads come up from the ground every so often, once they have got there.
+fn glance(s: Scene, every: f32, span: f32) -> f32 {
+    if s.d.clock < 2.5 {
+        return 0.0
+    }
+    swell(0.0, 0.15, 0.85, 1.0, event(s.age, every, span, s.d.seed ^ 77u32))
+}
+
+/// Mouth at the ground, working from side to side, and up now and then to
+/// look about while the last mouthful goes down.
+fn graze(s: Scene, p: Plan, base: Pose) -> Pose {
+    let up = glance(s, 11.0, 2.9)
+    let chew = s.age * mix(1.9, 1.4, up) / s.size.sqrt()
+    let nod = mix(s.n.browse, 0.05, up)
+    Pose {
+        fore: -stoop(p, s.n.browse) * (1.0 - up),
+        muzzle: 1.0 - up,
+        offer: 0.015 + 0.02 * max(0.0, wave(s.age * 0.55)),
+        nod: nod + 0.05 * wave(chew) * (1.0 - up),
+        turn: base.turn * up + 0.4 * drift(s.age, 1.9, s.d.seed ^ 13u32) * (1.0 - up),
+        gape: 0.07 + 0.07 * wave(chew),
+        grind: 0.07 * wave(chew + 0.25),
+        ears: 0.12 * (1.0 - up) - 0.15 * up,
+        ..base,
+    }
+}
+
+/// Long quiet draughts with the head still, broken by wary looks.
+fn drink(s: Scene, p: Plan, base: Pose) -> Pose {
+    let up = glance(s, 9.0, 2.4)
+    Pose {
+        fore: (-stoop(p, s.n.browse) - 0.03) * (1.0 - up),
+        muzzle: 1.0 - up,
+        offer: 0.0,
+        nod: mix(s.n.browse * 0.7, 0.0, up),
+        turn: base.turn * up,
+        gape: 0.05 + 0.05 * wave(s.age * 1.3 / s.size.sqrt()) * (1.0 - up),
+        ears: 0.1 + 0.12 * wave(s.age * 0.65),
+        ..base,
+    }
+}
+
+/// Lying but awake: a deer chews its cud, a wolf surveys its country.
+fn rest(s: Scene, base: Pose) -> Pose {
+    let cud = ramp(-0.5, 0.0, drift(s.age, 12.0, s.d.seed ^ 31u32))
+    let chew = s.age * 1.25
+    let munch = if s.n.kneels {
+        cud
+    } else {
+        0.0
+    }
+    Pose {
+        turn: base.turn * 1.3,
+        gape: base.gape + 0.05 * munch * (1.0 + wave(chew)),
+        grind: 0.1 * munch * wave(chew + 0.25),
+        lids: 0.18,
+        curl: base.curl - 0.5 * s.side,
+        ..base,
+    }
+}
+
+/// Asleep, each in its own way: nose to flank, nose to tail, or chin on the
+/// ground.
+fn sleep(s: Scene, base: Pose) -> Pose {
+    let deep = ramp(0.55, 1.0, s.down)
+    let calm = Pose { neck: 0.0, nod: -0.1, turn: 0.0, ears: 0.25, lids: 1.0, wag: 0.0, ..base }
+    match s.d.form {
+        STAG | HIND | CALF => Pose {
+            turn: 3.7 * s.side * deep,
+            tilt: 0.2 * s.side * deep,
+            muzzle: deep,
+            offer: 0.07,
+            nod: 0.3 * deep,
+            bend: 0.6 * s.side * deep,
+            ..calm,
+        },
+        WOLF | FOX => Pose {
+            bend: 1.6 * s.side * deep,
+            turn: 2.3 * s.side * deep,
+            muzzle: deep,
+            offer: 0.09,
+            nod: -0.15 * deep,
+            curl: -2.2 * s.side * deep,
+            tail: 0.1,
+            ..calm,
+        },
+        HARE => Pose { neck: -0.3, ears: 1.0, ..calm },
+        _ => Pose {
+            turn: 0.35 * s.side * deep,
+            muzzle: deep,
+            offer: 0.09,
+            nod: 0.12 * deep,
+            ..calm,
+        },
+    }
+}
+
+/// Share of the way down at which the wrists of a kneeling animal meet the
+/// ground.
+fn kneel(p: Plan) -> f32 {
+    let j = LIMBS + UPPER
+    let arm = (p.joint[j] - p.joint[j + 1usize]).len() * -KNEELING[0].normalize().y
+    let forearm = (p.joint[j + 1usize] - p.joint[j + 2usize]).len()
+    clamp((p.joint[j].y - arm - forearm) / (p.height * clearance(p, CHEST, false)), 0.0, 1.0)
+}
+
+/// The weight of lying down laid over whatever else the body is doing.
+fn recline(s: Scene, p: Plan, pose: Pose) -> Pose {
+    let first = ramp(0.0, 0.45, s.down)
+    let second = ramp(0.36, 0.86, s.down)
+    let settled = ramp(0.75, 1.0, s.down)
+    let kneeling = swell(0.02, 0.25, 0.5, 0.85, s.down)
+    // A kneeling animal stops on its wrists until the hindquarters are down.
+    let (fore, hind) = if s.n.kneels {
+        (mix(kneel(p) * first, 1.0, ramp(0.55, 0.95, s.down)), second)
+    } else {
+        (second, first)
+    }
+    Pose {
+        fore: mix(pose.fore, -clearance(p, CHEST, false), fore),
+        hind: mix(pose.hind, -clearance(p, PELVIS, false), hind),
+        roll: pose.roll + 0.14 * s.side * settled,
+        neck: pose.neck - 0.3 * kneeling,
+        ..pose,
+    }
+}
+
+/// Frozen, with everything pointed at whatever it was.
+fn watch(s: Scene, base: Pose) -> Pose {
+    Pose {
+        neck: 0.18 + 0.4 * s.n.low * (1.0 - s.d.fear),
+        nod: 0.0,
+        turn: 0.0,
+        sway: 0.0,
+        roll: 0.0,
+        wag: 0.0,
+        ears: -0.2,
+        gape: 0.0,
+        ..base,
+    }
+}
+
+fn call(s: Scene, base: Pose) -> Pose {
+    let t = progress(s, 2.4)
+    let draw = swell(0.0, 0.12, 0.14, 0.3, t)
+    let voice = swell(0.14, 0.3, 0.82, 1.0, t)
+    let heave = 0.5 + 0.5 * wave(s.d.clock * 1.4)
+    match s.d.form {
+        // The neck goes out and the muzzle up, and the flanks pump each groan.
+        STAG => Pose {
+            neck: base.neck - 0.25 * draw - 0.22 * voice,
+            nod: -0.15 * draw + (0.82 + 0.1 * heave) * voice,
+            gape: 0.42 * voice * (0.7 + 0.3 * heave),
+            arch: 0.12 * voice * heave,
+            shift: 0.03 * voice,
+            ears: 0.45 * voice,
+            tail: 0.3 * voice,
+            ..base,
+        },
+        WOLF => Pose {
+            neck: base.neck - 0.15 * draw + 0.45 * voice,
+            nod: -0.2 * draw + (1.25 + 0.05 * heave) * voice,
+            gape: 0.2 * voice,
+            ears: 0.7 * voice,
+            lids: 0.6 * voice,
+            turn: 0.15 * drift(s.age, 1.4, s.d.seed) * voice,
+            tail: 0.0,
+            ..base,
+        },
+        FOX => {
+            let bark = max(0.0, wave(s.d.clock * 2.6)) * voice
+            Pose {
+                neck: base.neck + 0.1 * voice,
+                nod: 0.25 * voice + 0.12 * bark,
+                gape: 0.12 * voice + 0.4 * bark,
+                shift: 0.03 * bark,
+                ears: 0.3 * voice,
+                ..base,
+            }
+        },
+        BEAR => Pose {
+            neck: base.neck - 0.1 * draw + 0.05 * voice,
+            nod: 0.3 * voice,
+            gape: 0.55 * voice,
+            turn: 0.35 * wave(s.d.clock * 0.45) * voice,
+            ears: 0.6 * voice,
+            ..base,
+        },
+        _ => Pose {
+            neck: base.neck + 0.12 * voice,
+            nod: 0.25 * voice,
+            gape: (0.12 + 0.12 * heave) * voice,
+            ..base,
+        },
+    }
+}
+
+/// A hind foot to the ear, a rub for those that cannot reach, and for a hare
+/// a wash of the face between the forepaws.
+fn scratch(s: Scene, base: Pose) -> Pose {
+    let on = swell(0.0, 0.18, 0.84, 1.0, progress(s, 2.0))
+    let rub = wave(s.d.clock * 1.5)
+    let jolt = wave(s.d.clock * 6.5) * on
+    // A deer balances on three legs and lowers its head. A dog sits.
+    let (squat, neck) = if deer(s.d.form) {
+        (-0.05, 0.5)
+    } else {
+        (-0.3, 0.25)
+    }
+    match s.d.form {
+        BOAR | BEAR => Pose {
+            sway: 0.05 * s.side * on,
+            roll: (0.1 * s.side + 0.05 * rub) * on,
+            hind: (-0.03 + 0.02 * rub) * on,
+            shift: 0.035 * rub * on,
+            neck: base.neck - 0.1 * on,
+            nod: 0.15 * on,
+            lids: 0.5 * on,
+            ..base,
+        },
+        // A deer reaches round and licks its flank.
+        STAG | HIND | CALF => Pose {
+            bend: 0.6 * s.side * on,
+            turn: 3.8 * s.side * on,
+            neck: base.neck + (-0.75 - base.neck) * on,
+            nod: (0.1 + 0.1 * rub) * on,
+            tilt: 0.15 * s.side * on,
+            gape: base.gape + 0.05 * (1.0 + rub) * on,
+            ears: 0.3 * on,
+            lids: 0.35 * on,
+            ..base,
+        },
+        HARE => Pose {
+            rear: 0.6 * on,
+            neck: base.neck - 0.75 * on,
+            nod: (-0.45 + 0.12 * wave(s.d.clock * 2.6)) * on,
+            tilt: 0.25 * rub * on,
+            ears: 0.3 * on,
+            lids: 0.7 * on,
+            ..base,
+        },
+        _ => Pose {
+            hind: squat * on,
+            fore: -0.02 * on,
+            sway: -0.05 * s.side * on,
+            roll: -0.1 * s.side * on,
+            bend: 0.55 * s.side * on,
+            neck: base.neck - neck * on,
+            turn: 0.75 * s.side * on,
+            tilt: (0.5 * on + 0.05 * jolt) * s.side,
+            nod: -0.25 * on + 0.04 * jolt,
+            ears: 0.5 * on,
+            lids: 0.55 * on,
+            ..base,
+        },
+    }
+}
+
+/// Snout in the turf, driven by the shoulders, or a hole dug by the forepaws.
+fn root(s: Scene, p: Plan, base: Pose) -> Pose {
+    let heave = wave(s.d.clock * 0.95)
+    let look = glance(s, 9.0, 2.0)
+    let low = 1.0 - look
+    if s.d.form == BOAR {
+        return Pose {
+            fore: (-stoop(p, s.n.browse) - 0.02 + 0.015 * heave) * low,
+            shift: 0.03 * heave * low,
+            muzzle: low,
+            offer: -0.02 + 0.03 * max(0.0, heave),
+            nod: (s.n.browse + 0.28 * heave) * low,
+            turn: 0.3 * drift(s.age, 1.6, s.d.seed ^ 13u32) * low + base.turn * look,
+            gape: 0.06 + 0.05 * wave(s.d.clock * 2.7),
+            ears: 0.2 * low,
+            tail: 0.2,
+            wag: 0.5 * wave(s.age * 1.9),
+            ..base,
+        }
+    }
+    let dig = wave(s.d.clock * 2.6)
+    Pose {
+        fore: -0.12 * low,
+        hind: 0.0,
+        shift: (-0.04 + 0.01 * dig) * low,
+        muzzle: low,
+        offer: 0.1,
+        nod: (s.n.browse + 0.05 * dig) * low,
+        turn: 0.12 * dig * low,
+        roll: 0.03 * dig * low,
+        ears: -0.1,
+        ..base,
+    }
+}
+
+fn stalk(s: Scene, base: Pose) -> Pose {
+    let bold = if s.d.form == WOLF || s.d.form == FOX {
+        1.0
+    } else {
+        0.5
+    }
+    let pause = swell(0.0, 0.2, 0.7, 1.0, event(s.age, 4.0, 1.4, s.d.seed ^ 41u32))
+    Pose {
+        fore: -0.19 * bold - 0.02 * pause,
+        hind: -0.14 * bold,
+        neck: -0.62 * bold,
+        nod: 0.1,
+        turn: 0.0,
+        ears: -0.18,
+        tail: s.n.ease + 0.25 * bold,
+        wag: 0.1 * wave(s.age * 0.7),
+        ..base,
+    }
+}
+
+fn threat(s: Scene, base: Pose) -> Pose {
+    let slow = wave(s.d.clock * 0.42)
+    let snap = max(0.0, wave(s.d.clock * 1.1 + 0.3 * drift(s.age, 1.7, s.d.seed)))
+    match s.d.form {
+        // Stiff-legged and lowered, teeth bare, the head never still.
+        WOLF => Pose {
+            fore: -0.05,
+            shift: -0.02,
+            neck: -0.5 + 0.04 * slow,
+            nod: 0.06,
+            turn: 0.05 * slow,
+            gape: 0.22 + 0.12 * snap,
+            ears: 0.45,
+            tail: s.n.proud,
+            wag: 0.1 * wave(s.d.clock * 1.8),
+            arch: 0.12,
+            ..base,
+        },
+        FOX => Pose {
+            fore: -0.12,
+            hind: -0.03,
+            arch: 0.35,
+            neck: -0.25,
+            nod: 0.12,
+            gape: 0.35 + 0.25 * snap,
+            ears: 1.0,
+            tail: 0.5,
+            ..base,
+        },
+        BOAR => Pose {
+            fore: -0.03,
+            neck: -0.22 - 0.05 * snap,
+            nod: -0.12 + 0.1 * snap,
+            turn: 0.12 * slow,
+            gape: 0.05 + 0.14 * max(0.0, wave(s.d.clock * 4.5)),
+            ears: 0.3,
+            tail: s.n.alarm,
+            ..base,
+        },
+        // Weight rolls from paw to paw while the low head swings and huffs.
+        BEAR => Pose {
+            sway: 0.075 * slow,
+            roll: 0.07 * slow,
+            neck: -0.32,
+            nod: 0.1 + 0.1 * snap,
+            turn: -0.35 * slow,
+            gape: 0.15 + 0.3 * snap,
+            ears: 0.85,
+            ..base,
+        },
+        STAG => Pose {
+            fore: -0.03,
+            neck: -0.75 + 0.06 * slow,
+            nod: -0.75,
+            turn: 0.12 * slow,
+            tilt: 0.12 * slow,
+            ears: 0.6,
+            tail: s.n.proud,
+            ..base,
+        },
+        HARE => Pose { fore: -0.12, neck: -0.2, ears: 1.0, ..base },
+        _ => Pose { neck: 0.2, nod: 0.12 + 0.08 * snap, ears: 0.9, ..base },
+    }
+}
+
+/// The blow itself. Contact comes at 0.45 of the span, after a coil that
+/// loads the legs, and the body rides it out.
+fn strike(s: Scene, base: Pose) -> Pose {
+    let t = progress(s, 0.9)
+    let coil = swell(0.0, 0.2, 0.22, 0.42, t)
+    let hit = swell(0.22, 0.46, 0.54, 0.95, t)
+    let after = swell(0.5, 0.58, 0.72, 0.95, t)
+    let worry = wave(s.d.clock * 5.0) * after
+    let side = s.side
+    match s.d.form {
+        WOLF | FOX => Pose {
+            fore: -0.1 * coil + 0.02 * hit,
+            hind: -0.07 * coil,
+            shift: -0.08 * coil + 0.22 * hit,
+            neck: -0.45 * coil - 0.4 * hit,
+            nod: 0.1 * coil + 0.18 * hit,
+            tilt: 0.35 * side * hit,
+            turn: 0.35 * worry,
+            gape: 0.8 * swell(0.12, 0.36, 0.42, 0.48, t),
+            ears: 0.8,
+            tail: 0.6,
+            arch: 0.25 * coil - 0.1 * hit,
+            ..base,
+        },
+        // Under and up: the tusks travel from the ground to the ribs.
+        BOAR => Pose {
+            fore: -0.08 * coil + 0.05 * hit,
+            hind: -0.05 * coil,
+            shift: -0.05 * coil + 0.14 * hit,
+            neck: -0.5 * coil + 0.3 * hit,
+            nod: -0.4 * coil + 0.65 * hit,
+            turn: (-0.3 * coil + 0.6 * hit) * side,
+            tilt: (-0.2 * coil + 0.55 * hit) * side,
+            gape: 0.2 * hit,
+            ears: 0.6,
+            tail: s.n.alarm,
+            ..base,
+        },
+        BEAR => Pose {
+            rear: 0.32 * coil + 0.2 * hit - 0.1 * after,
+            shift: 0.02 * coil + 0.12 * hit,
+            sway: -0.05 * side * hit,
+            roll: (-0.14 * coil + 0.2 * hit) * side,
+            bend: (0.3 * coil - 0.55 * hit) * side,
+            neck: -0.2 * hit,
+            turn: -0.3 * side * hit,
+            gape: 0.5 * hit + 0.2 * coil,
+            ears: 0.9,
+            ..base,
+        },
+        // Chin tucked so that the tines lead, then the whole neck drives.
+        STAG => Pose {
+            fore: -0.09 * coil - 0.05 * hit,
+            hind: -0.04 * coil,
+            shift: -0.06 * coil + 0.2 * hit,
+            neck: -1.25 * coil - 1.0 * hit + 0.25 * after,
+            nod: -1.05 * coil - 0.95 * hit + 0.5 * after,
+            turn: 0.25 * side * hit + 0.25 * worry,
+            tilt: 0.3 * worry,
+            ears: 0.7,
+            ..base,
+        },
+        HARE => Pose { rear: 0.85 * swell(0.0, 0.3, 0.7, 1.0, t), hind: -0.05, ears: 0.9, ..base },
+        _ => Pose { rear: 0.3 * coil + 0.18 * hit, neck: 0.15 * coil, nod: 0.1, ears: 1.0, ..base },
+    }
+}
+
+fn rear(s: Scene, base: Pose) -> Pose {
+    let t = progress(s, 2.2)
+    let crouch = swell(0.0, 0.1, 0.1, 0.24, t)
+    let up = swell(0.08, 0.34, 0.74, 1.0, t)
+    let balance = 0.03 * drift(s.age, 1.1, s.d.seed ^ 51u32)
+    let (angle, squat, shift) = match s.d.form {
+        BEAR => (1.22, 0.04, 0.12),
+        HARE => (0.95, -0.02, 0.06),
+        WOLF | FOX => (0.7, -0.06, 0.05),
+        BOAR => (0.4, -0.03, 0.05),
+        _ => (0.95, -0.04, 0.05),
+    }
+    Pose {
+        rear: (angle + balance) * up,
+        fore: -0.06 * crouch,
+        hind: -0.07 * crouch + squat * up,
+        shift: shift * up - 0.02 * crouch,
+        sway: balance * up,
+        neck: base.neck - 0.35 * up * angle,
+        nod: 0.05,
+        turn: base.turn + 0.4 * drift(s.age, 1.3, s.d.seed ^ 53u32) * up,
+        ears: -0.2,
+        ..base,
+    }
+}
+
+/// Struck: the body is driven along the blow and hunches round it, while the
+/// head stays behind and then whips after.
+fn flinch(s: Scene, base: Pose) -> Pose {
+    let t = progress(s, 0.5)
+    let hit = swell(0.0, 0.16, 0.2, 1.0, t)
+    let whip = swell(0.12, 0.38, 0.4, 1.0, t)
+    let across = s.blow.y
+    Pose {
+        shift: 0.12 * s.blow.x * hit,
+        sway: 0.13 * across * hit,
+        roll: 0.24 * across * hit,
+        bend: -0.4 * across * hit,
+        fore: -0.09 * hit,
+        hind: -0.15 * hit,
+        arch: 0.4 * hit,
+        neck: base.neck + 0.22 * hit - 0.25 * whip,
+        turn: -0.5 * across * whip,
+        tilt: -0.25 * across * whip,
+        nod: 0.15 * hit,
+        gape: 0.28 * hit,
+        ears: 1.0,
+        lids: 0.7 * hit,
+        tail: mix(base.tail, s.n.alarm, 0.7),
+        ..base,
+    }
+}
+
+/// Teeth in, brace, tear, and swallow with the head up.
+fn feed(s: Scene, p: Plan, base: Pose) -> Pose {
+    let look = glance(s, 8.0, 2.2)
+    let low = 1.0 - look
+    let t = fract(s.age * 0.42 + chance(s.d.seed))
+    let tear = swell(0.45, 0.6, 0.68, 0.8, t)
+    let chew = wave(s.age * 2.6 / s.size.sqrt())
+    Pose {
+        fore: -stoop(p, s.n.browse) * 0.8 * low - 0.03 * tear,
+        hind: -0.03 * tear,
+        shift: -0.07 * tear * low,
+        muzzle: low,
+        offer: 0.1 + 0.1 * tear,
+        nod: (s.n.browse + 0.35 * tear) * low + 0.1 * look,
+        turn: (0.3 * drift(s.age, 2.3, s.d.seed ^ 13u32) + 0.25 * wave(s.age * 3.1) * tear) * low + base.turn * look,
+        tilt: 0.35 * drift(s.age, 1.2, s.d.seed ^ 17u32) * low,
+        gape: 0.14 + 0.13 * chew * (1.0 - tear),
+        ears: 0.25 * low,
+        ..base,
+    }
+}
+
+/// Only the head is out of the water, its face laid along the surface. The
+/// shoulders of one with little neck ride high enough to let it breathe.
+fn swim(s: Scene, p: Plan, base: Pose) -> Pose {
+    let stroke = wave(s.age * 1.35)
+    let nod = breathe(p)
+    let clear = 0.1
+    Pose {
+        fore: max(0.0, clear + DRAUGHT - (p.joint[NECK].y + nose(p, 0.0, BACK, nod, 1.0)) / p.height),
+        nod,
+        muzzle: 1.0,
+        offer: clear,
+        roll: 0.05 * stroke,
+        bend: 0.08 * stroke,
+        turn: 0.0,
+        ears: 0.3,
+        tail: 1.1,
+        wag: 0.25 * stroke,
+        ..base,
+    }
+}
+
+/// Seconds a body this tall takes to go down.
+pub fn collapse(size: f32) -> f32 {
+    max(0.45, 1.05 * size.sqrt())
+}
+
+/// The legs go one after another, the body rolls onto the side the blow was
+/// driving it to, and the head is the last to come to rest.
+fn die(s: Scene, p: Plan, base: Pose) -> Pose {
+    let t = s.d.clock / collapse(s.size)
+    let side = fallen(s)
+    let tip = ramp(0.08, 0.95, t)
+    let since = max(0.0, t - 0.92)
+    let rock = exp(-5.0 * since) * wave(1.9 * since)
+    let crown = if s.d.form == STAG {
+        0.6
+    } else {
+        0.15
+    }
+    // One that dies in deep water only turns over, a flank above the surface.
+    let sag = |bone: usize, knees: f32| {
+        let land = mix(clearance(p, bone, false) * knees, clearance(p, bone, true), tip)
+        mix(land, (clearance(p, bone, true) + keel(p) - DRAUGHT) * tip, s.afloat)
+    }
+    Pose {
+        fore: 0.05 * rock - sag(CHEST, ramp(0.0, 0.5, t)),
+        hind: 0.03 * rock - sag(PELVIS, ramp(0.1, 0.62, t)),
+        shift: 0.0,
+        sway: 0.1 * side * tip,
+        rear: 0.0,
+        roll: side * (mix(1.5, 1.2, s.afloat) * tip * tip.sqrt() - 0.16 * rock),
+        arch: 0.12 * tip,
+        bend: -0.12 * side * tip,
+        neck: base.neck * (1.0 - tip) + 0.15 * swell(0.0, 0.15, 0.25, 0.6, t),
+        nod: 0.6 * crown * tip,
+        turn: 0.12 * side * ramp(0.4, 1.1, t),
+        tilt: -crown * side * tip,
+        muzzle: ramp(0.35, 1.12, t),
+        offer: p.zones[p.zone_count - 1usize].radius / p.height + 0.05 * crown + 0.03 * abs(rock),
+        gape: 0.16 * ramp(0.6, 1.4, t),
+        grind: 0.0,
+        ears: 0.35,
+        lids: 0.42,
+        tail: base.tail * (1.0 - tip),
+        curl: 0.0,
+        wag: 0.0,
+        shake: 0.0,
+        limp: ramp(0.05, 0.7, t),
+    }
+}
+
+/// How deep a body that floats on its side lies in the water.
+pub fn keel(p: Plan) -> f32 {
+    1.5 * p.girth / p.height
+}
+
+/// The side a dying animal falls to.
+fn fallen(s: Scene) -> f32 {
+    if abs(s.blow.y) > 0.15 {
+        sign(s.blow.y)
+    } else {
+        s.side
+    }
+}
+
+pub fn pose(s: Scene, p: Plan) -> Pose {
+    let base = bearing(s, p)
+    let pose = match s.d.act {
+        GRAZE => graze(s, p, base),
+        DRINK => drink(s, p, base),
+        REST => rest(s, base),
+        SLEEP => sleep(s, base),
+        WATCH => watch(s, base),
+        CALL => call(s, base),
+        SCRATCH => scratch(s, base),
+        SHAKE => Pose {
+            shake: swell(0.0, 0.08, 0.8, 1.0, progress(s, 1.3)),
+            fore: -0.03,
+            hind: -0.03,
+            lids: 0.6,
+            ears: 0.3,
+            turn: 0.0,
+            ..base,
+        },
+        ROOT => root(s, p, base),
+        STALK => stalk(s, base),
+        THREAT => threat(s, base),
+        STRIKE => strike(s, base),
+        REAR => rear(s, base),
+        FLINCH => flinch(s, base),
+        FEED => feed(s, p, base),
+        SWIM => swim(s, p, base),
+        DEAD => return die(s, p, base),
+        _ => base,
+    }
+    if s.down > 0.0 {
+        recline(s, p, pose)
+    } else {
+        pose
+    }
+}
+
+fn held(reach: vec3, toe: f32, knee: f32) -> Limb {
+    Limb { reach, held: true, bend: vec3(toe, knee, 0.0), ..FREE }
+}
+
+/// Which leg an animal favours when one is lifted.
+fn chosen(s: Scene, fore: bool) -> usize {
+    let right = if s.side > 0.0 {
+        1usize
+    } else {
+        0usize
+    }
+    if fore {
+        right
+    } else {
+        right + 2usize
+    }
+}
+
+pub fn limbs(s: Scene, p: Plan) -> [Limb; 4] {
+    let mut l = [FREE; 4]
+    let fore = chosen(s, true)
+    let hind = chosen(s, false)
+    let clock = s.d.clock
+    match s.d.act {
+        GRAZE | DRINK => {
+            // One forefoot before the other, changing now and then.
+            let lead = 0.1 * sign(drift(s.age, 7.0, s.d.seed ^ 61u32))
+            let spread = if s.d.act == DRINK {
+                0.05
+            } else {
+                0.015
+            }
+            l[0].reach = vec3(lead, 0.0, -spread)
+            l[1].reach = vec3(-lead, 0.0, spread)
+        },
+        STAND => rest_a_leg(s, mut l),
+        WATCH => if clock > 0.7 && chance(s.d.seed ^ 63u32) > 0.45 && s.d.form != BEAR && s.d.speed < 0.1 {
+            l[fore] = held(vec3(0.03, 0.14, 0.0), -1.0, 0.7)
+        },
+        SCRATCH => groom(s, p, hind, mut l),
+        ROOT => if s.d.form != BOAR {
+            for k in 0usize..2usize {
+                let stroke = clock * 2.6 + 0.5 * k.to_f32()
+                l[k] = held(vec3(0.04 + 0.1 * wave(stroke), 0.03 + 0.06 * max(0.0, wave(stroke + 0.25)), 0.0), -0.5 + 0.4 * wave(stroke), 0.2)
+            }
+        },
+        THREAT => paw(s, fore, mut l),
+        STRIKE => lash(s, fore, mut l),
+        REAR => raise(s, mut l),
+        SWIM => for k in 0usize..4usize {
+            let stroke = s.age * 1.35 + [0.0, 0.5, 0.5, 0.0][k]
+            l[k] = held(vec3(0.05 + 0.2 * wave(stroke), 0.1 + 0.09 * wave(stroke + 0.25), 0.0), -0.4 - 0.4 * wave(stroke + 0.25), 0.3)
+        },
+        DEAD => fail(s, mut l),
+        _ => {},
+    }
+    if s.down > 0.0 && s.d.act != DEAD {
+        fold(s, p, mut l)
+    }
+    l
+}
+
+/// The leg an animal goes lame on when it is weak.
+pub fn lame(seed: u32) -> usize {
+    (seed % 4u32).to_usize()
+}
+
+/// Standing long, an animal lets one hind leg rest on its toe, and a lame one
+/// keeps its bad foot off the ground.
+fn rest_a_leg(s: Scene, mut l: [Limb; 4]) {
+    if s.d.speed > 0.1 {
+        return
+    }
+    if s.d.vigor < 0.5 {
+        l[lame(s.d.seed)] = held(vec3(0.03, 0.05, 0.0), -0.6, 0.35)
+        return
+    }
+    let tired = drift(s.age, 14.0, s.d.seed ^ 65u32)
+    if s.d.heed < 0.4 && abs(tired) > 0.35 && s.d.form != HARE && s.d.form != BEAR {
+        let k = if tired > 0.0 {
+            3usize
+        } else {
+            2usize
+        }
+        l[k].bend = vec3(-0.5, 0.0, 0.0)
+        l[k].reach = vec3(0.04, 0.0, 0.0)
+    }
+}
+
+fn groom(s: Scene, p: Plan, hind: usize, mut l: [Limb; 4]) {
+    let on = swell(0.0, 0.14, 0.84, 0.94, progress(s, 2.0))
+    match s.d.form {
+        STAG | HIND | CALF | BOAR | BEAR => {},
+        HARE => for k in 0usize..2usize {
+            let mut lie = WASHING
+            lie[1].y += 0.25 * wave(s.d.clock * 2.6)
+            l[k] = Limb { slack: on, lie, ..FREE }
+        },
+        _ => if on > 0.2 {
+            let ear = mix(p.joint[NAPE], p.joint[POLL], 0.6)
+            let jolt = 0.035 * wave(s.d.clock * 6.5)
+            let at = vec3(ear.x * 0.85, ear.y * 0.88, s.side * (p.girth + 0.05 * p.height)) - p.sole[hind]
+            l[hind] = held(at / p.height + vec3(jolt, jolt, 0.0), 0.3, 0.0)
+        },
+    }
+}
+
+/// Dragging a hoof through the turf before a charge.
+fn paw(s: Scene, fore: usize, mut l: [Limb; 4]) {
+    if s.d.form != BOAR && !deer(s.d.form) {
+        return
+    }
+    let t = fract(s.d.clock * 0.8)
+    let back = ramp(0.35, 0.75, t) - ramp(0.8, 1.0, t)
+    let lift = swell(0.0, 0.2, 0.3, 0.42, t) + 0.6 * swell(0.7, 0.8, 0.86, 1.0, t)
+    if s.d.clock > 0.4 && wave(s.d.clock * 0.13) > -0.3 {
+        l[fore] = held(vec3(0.16 - 0.34 * back, 0.01 + 0.13 * lift, 0.0), -0.5 * back - 0.4 * lift, 0.5 * lift)
+    }
+}
+
+fn lash(s: Scene, fore: usize, mut l: [Limb; 4]) {
+    let t = progress(s, 0.9)
+    let cock = swell(0.02, 0.24, 0.26, 0.45, t)
+    let hit = swell(0.24, 0.45, 0.5, 0.75, t)
+    if t > 0.78 {
+        return
+    }
+    match s.d.form {
+        // Up and out to the side, then across and down with the whole trunk.
+        BEAR => {
+            l[fore] = held(vec3(0.12 * cock + 0.42 * hit, 0.5 * cock + 0.42 * hit, s.side * (0.22 * cock - 0.24 * hit)), 0.5 * cock - 0.7 * hit, 0.0)
+        },
+        HIND | CALF => for k in 0usize..2usize {
+            let late = 0.05 * (k ^ fore).to_f32()
+            let kick = swell(0.2 + late, 0.42 + late, 0.46 + late, 0.75, t)
+            l[k] = held(vec3(0.1 * cock + 0.42 * kick, 0.25 * cock + 0.42 * kick, 0.0), -0.7 * cock, 0.9 * cock)
+        },
+        HARE => for k in 0usize..2usize {
+            let punch = max(0.0, wave(s.d.clock * 5.0 + 0.5 * k.to_f32()))
+            l[k] = held(vec3(0.05 + 0.4 * punch, 0.75 + 0.2 * punch, 0.0), 0.2, 0.0)
+        },
+        _ => {},
+    }
+}
+
+fn raise(s: Scene, mut l: [Limb; 4]) {
+    let up = swell(0.1, 0.24, 0.72, 0.92, progress(s, 2.2))
+    let lie = if deer(s.d.form) || s.d.form == BOAR {
+        PRANCING
+    } else {
+        DANGLING
+    }
+    for k in 0usize..2usize {
+        l[k] = Limb { slack: up, lie, ..FREE }
+    }
+}
+
+/// Legs fold as the body really comes down on them and bear it again as it
+/// rises, whatever stage the act has reached.
+fn fold(s: Scene, p: Plan, mut l: [Limb; 4]) {
+    let sunk = ramp(0.55, 0.95, s.down)
+    let mut knelt = KNELT
+    for i in 0usize..4usize {
+        knelt[i] = mix(KNEELING[i], KNELT[i], sunk)
+    }
+    let chest = -s.low.x / clearance(p, CHEST, false)
+    let rump = -s.low.y / clearance(p, PELVIS, false)
+    let hind = Limb { slack: ramp(0.35, 0.85, rump), lie: TUCKED, ..FREE }
+    let fore = if s.n.kneels {
+        let wrists = kneel(p)
+        Limb { slack: ramp(0.45 * wrists, 0.95 * wrists, chest), lie: knelt, ..FREE }
+    } else {
+        // Paws out in front, or tucked in by one that curls up to sleep.
+        let lie = if s.d.act == SLEEP && s.d.form != BEAR && s.d.form != HARE && s.down > 0.8 {
+            CURLED
+        } else {
+            SPHINX
+        }
+        Limb { slack: ramp(0.3, 0.95, chest), lie, ..FREE }
+    }
+    l = [fore, fore, hind, hind]
+}
+
+fn fail(s: Scene, mut l: [Limb; 4]) {
+    let t = s.d.clock / collapse(s.size)
+    for k in 0usize..4usize {
+        let own = chance(s.d.seed.wrapping_add(k.to_u32() * 31u32))
+        let start = [0.0, 0.06, 0.14, 0.1][k] + 0.08 * own
+        let (bent, stiff) = if k < 2usize {
+            (KNELT, STIFF_FORE)
+        } else {
+            (TUCKED, STIFF_HIND)
+        }
+        let out = ramp(0.45, 1.05, t)
+        let mut lie = bent
+        for i in 0usize..4usize {
+            lie[i] = mix(bent[i], stiff[i] + vec3(0.5 * (own - 0.5), 0.0, 0.0), out)
+        }
+        l[k] = Limb { slack: ramp(start, start + 0.34, t), lie, ..FREE }
+    }
+}
+
+/// How far a shake has turned the part of the body it reaches after `lag`
+/// seconds.
+pub fn quiver(d: Drive, shake: f32, size: f32, lag: f32) -> f32 {
+    shake * wave((d.clock - lag) * clamp(5.0 / size.sqrt(), 4.0, 10.0)) * ramp(0.0, 0.12, d.clock - lag)
+}

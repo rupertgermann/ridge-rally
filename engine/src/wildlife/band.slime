@@ -1,0 +1,470 @@
+//! Who lives where. Bands arrive out of sight, in country that suits them,
+//! and make room for others once the player has left them far behind.
+
+use anatomy.{STAG, HIND, CALF, WOLF, BOAR, BEAR, FOX, HARE, SPIDER}
+
+use motion.{STAND, GRAZE}
+
+use sandbox.{Game, biome, ground}
+
+use crate.frontier.{seed as region_seed}
+
+use crate.wildlife.being.{Animal, Band, Errand, Mode, Wild, NOBODY, alive, newborn, perform}
+
+use crate.wildlife.compass.{between, heading, roll, unit}
+
+use crate.wildlife.flesh.{watched}
+
+use crate.wildlife.gait.{tread}
+
+use crate.wildlife.species.{temper}
+
+use crate.wildlife.terrain.{NOWHERE, RIM, clearway, footing, prospect, steepness}
+
+// Farther than this from the player, and out of view, life goes on without
+// being computed.
+const HORIZON: f32 = 150.0
+
+// Nearer than this, nobody turns up from nowhere.
+const OFFING: f32 = 62.0
+
+@copy
+struct Berth {
+    kind: i32,
+    size: usize,
+}
+
+fn berth(realm: i32, b: usize) -> Berth {
+    if realm == 1 {
+        return Berth { kind: SPIDER, size: 3usize }
+    }
+    let wild = [Berth { kind: HIND, size: 6usize }, Berth { kind: BOAR, size: 4usize }, Berth {
+        kind: WOLF,
+        size: 5usize,
+    }, Berth { kind: BEAR, size: 2usize }, Berth { kind: FOX, size: 2usize }, Berth {
+        kind: HARE,
+        size: 2usize,
+    }, Berth { kind: SPIDER, size: 3usize }, Berth { kind: 0, size: 0usize }]
+    let ash = [Berth { kind: WOLF, size: 5usize }, Berth { kind: HIND, size: 6usize }, Berth {
+        kind: WOLF,
+        size: 4usize,
+    }, Berth { kind: BEAR, size: 2usize }, Berth { kind: FOX, size: 2usize }, Berth {
+        kind: HARE,
+        size: 2usize,
+    }, Berth { kind: SPIDER, size: 3usize }, Berth { kind: 0, size: 0usize }]
+    if realm == 2 {
+        ash[b]
+    } else {
+        wild[b]
+    }
+}
+
+// Chance that a stretch of country has this kind at all. Boar shun the snow,
+// hares love open steppe and a bear needs much land.
+fn abundance(kind: i32, land: i32) -> f32 {
+    match kind {
+        BOAR => if land == 2 || land == 3 {
+            0.25
+        } else {
+            0.85
+        },
+        WOLF => 0.85,
+        BEAR => if land == 3 {
+            0.1
+        } else {
+            0.5
+        },
+        FOX => 0.8,
+        HARE => if land == 3 || land == 4 {
+            1.0
+        } else {
+            0.7
+        },
+        _ => 1.0,
+    }
+}
+
+// How many come, and how old the last ones are.
+fn number(kind: i32, room: usize, mut luck: u32) -> usize {
+    let least = match kind {
+        HIND => 4usize,
+        WOLF => 3usize,
+        BOAR | HARE => 2usize,
+        _ => 1usize,
+    }
+    let extra = (roll(mut luck) * (room - least + 1usize).to_f32()).trunc_i32().to_usize()
+    if kind == BEAR && roll(mut luck) < 0.5 {
+        1usize
+    } else {
+        least + extra
+    }
+}
+
+fn member(g: Game, kind: i32, k: usize, mut luck: u32) -> Animal {
+    let form = if kind != HIND {
+        kind
+    } else if k == 0usize {
+        STAG
+    } else if k == 3usize || k == 5usize {
+        CALF
+    } else {
+        HIND
+    }
+    let scale = match form {
+        STAG => between(mut luck, 1.0, 1.15),
+        WOLF => between(mut luck, 0.92, 1.05) * if g.realm == 2 {
+            1.23
+        } else {
+            1.0
+        },
+        BOAR => if k > 1usize {
+            between(mut luck, 0.4, 0.5)
+        } else {
+            between(mut luck, 0.92, 1.1)
+        },
+        BEAR => if k > 0usize {
+            between(mut luck, 0.38, 0.48)
+        } else {
+            between(mut luck, 0.94, 1.1)
+        },
+        SPIDER => between(mut luck, 0.84, 1.05),
+        _ => between(mut luck, 0.9, 1.04),
+    }
+    Animal {
+        scale,
+        hunger: between(mut luck, 0.1, 0.65),
+        thirst: between(mut luck, 0.0, 0.6),
+        fatigue: between(mut luck, 0.0, 0.5),
+        dir: heading(6.2831853 * roll(mut luck)),
+        due: 0.2 * roll(mut luck),
+        until: 3.0 * roll(mut luck),
+        lag: 0.06 * roll(mut luck),
+        ..newborn(form),
+    }
+}
+
+/// Lay out the bands of a region, all of them empty.
+pub fn found(mut w: Wild, g: Game) {
+    let mut first = 0usize
+    let mut luck = region_seed(g).wrapping_mul(3119u32) ^ 2112u32
+    for b in 0usize..w.bands.len() {
+        let place = berth(g.realm, b)
+        w.bands[b] = Band {
+            kind: place.kind,
+            first,
+            size: 0usize,
+            errand: Errand.Forage,
+            until: 0.0,
+            goal: vec2(0.0),
+            mark: NOBODY,
+            chasing: false,
+            escape: vec2(0.0),
+            cowed: 40.0 * roll(mut luck),
+            spent: 0.0,
+            loss: 0.0,
+            turn: 0.0,
+            arc: vec2(0.0),
+            chorus: 20.0 + 160.0 * roll(mut luck),
+            away: 0.0,
+            luck: luck ^ b.to_u32() * 7919u32,
+        }
+        first += place.size
+    }
+    for i in 0usize..w.animals.len() {
+        w.animals[i].form = 0
+    }
+}
+
+/// Bring a band into the ring between two distances around the player.
+fn muster(mut w: Wild, g: Game, h: [f32], b: usize, near: f32, far: f32) {
+    let band = w.bands[b]
+    let mut luck = band.luck
+    w.bands[b].size = 0usize
+    if roll(mut luck) > abundance(band.kind, biome(g.eye.xz + g.offset)) {
+        w.bands[b].away = between(mut luck, 40.0, 90.0)
+        w.bands[b].luck = luck
+        return
+    }
+    // Broken country takes a few looks before a place with room turns up.
+    let mut center = vec2(NOWHERE)
+    let mut found = false
+    for _ in 0..5 {
+        center = if band.kind == SPIDER {
+            lair(w, g, h, near, far, mut luck)
+        } else {
+            prospect(w.land, g, h, g.eye.xz, near, far, temper(band.kind).cover, g.eye.xz, mut luck)
+        }
+        found = center.x != NOWHERE && roomy(w, g, h, band.kind, center) && (near < 50.0 || !watched(w, h, vec3(center.x, ground(h, center.x, center.y), center.y)))
+        if found {
+            break
+        }
+    }
+    let size = number(band.kind, berth(g.realm, b).size, mut luck)
+    w.bands[b].luck = luck
+    w.bands[b].away = between(mut luck, 3.0, 9.0)
+    if !found {
+        return
+    }
+    for k in 0usize..size {
+        let a = member(g, band.kind, k, mut luck)
+        if !settle(mut w, g, h, b, k, a, center, near, mut luck) {
+            break
+        }
+        w.bands[b].size = k + 1usize
+    }
+    w.bands[b].luck = luck
+    w.bands[b].goal = center
+    w.bands[b].errand = Errand.Forage
+    w.bands[b].until = between(mut luck, 15.0, 60.0)
+    w.bands[b].loss = 0.0
+    w.bands[b].mark = NOBODY
+}
+
+// Whether an animal could walk off in most directions, rather than being
+// marooned on a ledge.
+fn roomy(w: Wild, g: Game, h: [f32], kind: i32, p: vec2) -> bool {
+    if kind == SPIDER {
+        return true
+    }
+    let at = vec3(p.x, ground(h, p.x, p.y), p.y)
+    let mut ways = 0
+    for k in 0usize..8usize {
+        if clearway(w.land, g, h, tread(newborn(kind)), at, heading(0.7853982 * k.to_f32()), 11.0) >= 11.0 {
+            ways += 1
+        }
+    }
+    ways > 3
+}
+
+// Find room for one more beside the others.
+fn settle(mut w: Wild, g: Game, h: [f32], b: usize, k: usize, a: Animal, center: vec2, near: f32, mut luck: u32) -> bool {
+    let burrows = a.form == SPIDER
+    for j in 0usize..24usize {
+        let p = center + heading(6.2831853 * roll(mut luck)) * (temper(a.form).space * (0.4 + 0.9 * k.to_f32() + 0.12 * j.to_f32()))
+        let y = footing(w.land, g, h, burrows, p)
+        if y == NOWHERE || !burrows && (y < 0.3 || steepness(h, p) > 0.7) || (p - g.eye.xz).len() < near * 0.75 {
+            continue
+        }
+        put(mut w, b, k, Animal { p: vec3(p.x, y, p.y), ..a }, mut luck)
+        return true
+    }
+    false
+}
+
+fn put(mut w: Wild, b: usize, k: usize, a: Animal, mut luck: u32) {
+    let i = w.bands[b].first + k
+    luck = luck.wrapping_add(7177u32)
+    w.animals[i] = Animal {
+        band: b,
+        seed: luck,
+        luck: luck ^ 91u32,
+        goal: a.p.xz,
+        via: a.p.xz,
+        ..a,
+    }
+}
+
+// A chamber to lie in wait in, on the player's own level.
+fn lair(w: Wild, g: Game, h: [f32], near: f32, far: f32, mut luck: u32) -> vec2 {
+    for j in 0usize..40usize {
+        let p = g.eye.xz + heading(6.2831853 * roll(mut luck)) * between(mut luck, near, far)
+        let y = footing(w.land, g, h, true, p)
+        if y != NOWHERE && abs(y + 1.7 - g.eye.y) < 7.0 {
+            return p
+        }
+    }
+    vec2(NOWHERE)
+}
+
+/// Fill the empty country around a player who has just arrived, `unseen` if
+/// they walked here with their eyes open.
+pub fn populate(mut w: Wild, g: Game, h: [f32], unseen: bool) {
+    for b in 0usize..w.bands.len() {
+        let kind = w.bands[b].kind
+        if kind == 0 || kind == SPIDER && g.realm != 1 || w.bands[b].size > 0usize || w.bands[b].away > 0.0 {
+            continue
+        }
+        if unseen {
+            muster(mut w, g, h, b, OFFING, HORIZON - 12.0)
+            continue
+        }
+        let near = match kind {
+            SPIDER => 9.0 + 5.0 * b.to_f32(),
+            HARE => 18.0,
+            HIND => 26.0,
+            FOX => 34.0,
+            BOAR => 38.0,
+            _ => 60.0,
+        }
+        muster(mut w, g, h, b, near, near * 1.3 + 24.0)
+    }
+}
+
+/// A brand-new world opens on a stag and two hinds that have never met
+/// people, grazing between the landing and the lake.
+pub fn greet(mut w: Wild, h: [f32]) {
+    let places = [vec4(1.08, -6.1, -0.946, 0.324), vec4(4.92, -1.37, -0.72, -0.7), vec4(4.06, -7.43, -0.714, 0.7)]
+    let scales = [1.1, 0.9, 0.96]
+    let forms = [STAG, HIND, HIND]
+    let mut luck = 2112u32
+    for k in 0usize..3usize {
+        let q = places[k]
+        let a = Animal {
+            scale: scales[k],
+            p: vec3(q.x, ground(h, q.x, q.y), q.y),
+            dir: unit(q.zw, vec2(1.0, 0.0)),
+            trust: 0.92,
+            hunger: 0.7,
+            act: if k == 0usize {
+                STAND
+            } else {
+                GRAZE
+            },
+            until: 5.0 + 4.0 * k.to_f32(),
+            ..newborn(forms[k]),
+        }
+        put(mut w, 0usize, k, a, mut luck)
+    }
+    for i in 3usize..6usize {
+        w.animals[i].form = 0
+    }
+    w.bands[0].size = 3usize
+    w.bands[0].goal = vec2(3.2, -5.4)
+    w.bands[0].errand = Errand.Forage
+    w.bands[0].until = 100.0
+}
+
+// Whether a hunt is on for this animal, or a meal is being made of it. That
+// runs its course even where nobody is looking.
+fn sought(w: Wild, i: usize) -> bool {
+    for b in 0usize..w.bands.len() {
+        let band = w.bands[b]
+        if band.size > 0usize && band.mark == i.to_i32() && (band.errand == Errand.Hunt || band.errand == Errand.Feed) {
+            return true
+        }
+    }
+    false
+}
+
+/// Let one band go or come. Nobody sees either happen.
+pub fn turn_over(mut w: Wild, g: Game, h: [f32], b: usize, dt: f32) {
+    let band = w.bands[b]
+    let buried = band.kind == SPIDER && g.realm != 1
+    if band.size == 0usize {
+        w.bands[b].away -= dt
+        if band.kind == 0 || w.bands[b].away > 0.0 || buried && !w.you.buried {
+            return
+        }
+        if band.kind == SPIDER {
+            muster(mut w, g, h, b, 13.0, 38.0)
+        } else {
+            muster(mut w, g, h, b, OFFING, 118.0)
+        }
+        return
+    }
+    depart(mut w, g, h, b)
+}
+
+// A band that the player has left far behind goes its own way.
+fn depart(mut w: Wild, g: Game, h: [f32], b: usize) {
+    let band = w.bands[b]
+    let buried = band.kind == SPIDER && g.realm != 1
+    let reach = if buried {
+        46.0
+    } else {
+        HORIZON
+    }
+    let mut present = band.mark != NOBODY && sought(w, band.mark.to_usize())
+    for i in band.first..band.first + band.size {
+        let a = w.animals[i]
+        if a.form == 0 {
+            continue
+        }
+        let far = (a.p - g.eye).len()
+        let gone = (far > reach && !watched(w, h, a.p) || buried && !w.you.buried && far > 24.0) && !sought(w, i)
+        if gone && !alive(a) || a.form == 0 {
+            w.animals[i].form = 0
+        }
+        present = present || !gone
+    }
+    if present {
+        return
+    }
+    let mut luck = band.luck
+    for i in band.first..band.first + band.size {
+        w.animals[i].form = 0
+    }
+    w.bands[b].size = 0usize
+    // Country that was hunted empty stays empty for a while.
+    w.bands[b].away = between(mut luck, 4.0, 20.0) + 220.0 * min(2.0, band.loss)
+    w.bands[b].luck = luck
+}
+
+/// Let everyone go who is too far from where the player has turned up, and
+/// have others ready to come.
+pub fn release(mut w: Wild, g: Game, h: [f32]) {
+    for b in 0usize..w.bands.len() {
+        depart(mut w, g, h, b)
+        w.bands[b].away = min(w.bands[b].away, 220.0 * min(2.0, w.bands[b].loss))
+    }
+}
+
+/// A pack that was after the player follows them over the border. It turns up
+/// beside them, where a short run would have brought it, but not in view.
+pub fn pursue(mut w: Wild, g: Game, h: [f32], bands: [Band; 8], animals: [Animal; 24]) {
+    for b in 0usize..bands.len() {
+        let band = bands[b]
+        if band.size == 0usize || band.errand != Errand.Harry {
+            continue
+        }
+        let mut place = band.first
+        let mut turn = 0
+        for i in band.first..band.first + band.size {
+            while alive(animals[i]) && turn < 40 {
+                let p = verge(g.eye.xz, turn)
+                let y = footing(w.land, g, h, false, p)
+                turn += 1
+                if y == NOWHERE || y < 0.1 || watched(w, h, vec3(p.x, y, p.y)) {
+                    continue
+                }
+                w.animals[place] = Animal {
+                    p: vec3(p.x, y, p.y),
+                    dir: unit(g.eye.xz - p, vec2(1.0, 0.0)),
+                    goal: p,
+                    via: p,
+                    pace: 0.0,
+                    until: 0.0,
+                    mode: Mode.Circle,
+                    mark: NOBODY,
+                    ..animals[i],
+                }
+                perform(mut w.animals[place], STAND, 0.0)
+                place += 1usize
+                break
+            }
+        }
+        if place == band.first {
+            continue
+        }
+        for i in place..band.first + berth(g.realm, b).size {
+            w.animals[i].form = 0
+        }
+        w.bands[b] = Band { size: place - band.first, ..band }
+        w.mercy = 2.5
+    }
+}
+
+// Places along the border just crossed, on both sides of a point and further
+// out with every turn.
+fn verge(p: vec2, turn: i32) -> vec2 {
+    let aside = (11.0 + 1.3 * turn.to_f32()) * if turn % 2 == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+    if abs(p.x) > abs(p.y) {
+        vec2(sign(p.x) * (RIM - 1.0), p.y + aside)
+    } else {
+        vec2(p.x + aside, sign(p.y) * (RIM - 1.0))
+    }
+}

@@ -1,0 +1,107 @@
+//! What hangs from the skeleton and follows it late: the tail, the belly and
+//! the throat, each a damped spring carried along by its bone.
+
+use anatomy.{Plan, PELVIS, LOIN, NAPE, TAIL, BELLY, THROAT}
+
+use crate.{Bone, Rig, Drive, turned, level, DRINK}
+
+use crate.frame.{pitch, yaw, hang, aim, wave}
+
+use crate.nature.{Nature}
+
+/// One thing on a spring: where it is, how fast it moves and where its
+/// anchor last was.
+@copy
+pub struct Sway {
+    pub at: vec3,
+    pub speed: vec3,
+    pub anchor: vec3,
+}
+
+pub fn still(at: vec3) -> Sway {
+    Sway { at, speed: vec3(0.0), anchor: at }
+}
+
+/// Advance a spring whose anchor has moved to `anchor`. Damping acts on the
+/// motion relative to the anchor, so nothing trails at a steady speed.
+fn swing(mut s: Sway, anchor: vec3, rate: f32, damping: f32, dt: f32) {
+    if dt <= 0.0 {
+        s = still(anchor)
+        return
+    }
+    let steps = (dt * rate * 2.0).ceil()
+    let part = dt / steps
+    let drive = (anchor - s.anchor) / dt
+    for i in 0..steps.trunc_i32() {
+        s.speed = s.speed + ((s.anchor - s.at) * (rate * rate) + (drive - s.speed) * (2.0 * damping * rate)) * part
+        s.at = s.at + s.speed * part
+        s.anchor = s.anchor + drive * part
+    }
+}
+
+fn organ(mut r: Rig, p: Plan, bone: usize, from: usize, i: usize, rate: f32, extra: vec3, dt: f32) {
+    let held = hang(r.bone[from], r.bone[from], (p.joint[bone] - p.joint[from]) * r.scale)
+    swing(mut r.organs[i], held.p, rate, 0.3, dt)
+    let most = 0.045 * p.height * r.scale
+    let slip = r.organs[i].at - held.p
+    let far = slip.len()
+    r.bone[bone] = Bone {
+        p: held.p + slip * min(1.0, most / max(far, 0.0001)) + turned(held, extra),
+        ..held,
+    }
+}
+
+/// Flanks that heave with every breath, and a throat that swallows.
+pub fn flesh(mut r: Rig, p: Plan, d: Drive, dt: f32) {
+    let size = p.height * r.scale
+    let effort = mix(0.32, 2.3, d.winded) / size.sqrt().sqrt()
+    r.breath = fract(r.breath + effort * dt)
+    let alive = 1.0 - clamp(r.pose.limp, 0.0, 1.0)
+    let drawn = 0.5 + 0.5 * wave(r.breath + 0.06 * wave(r.breath))
+    let breath = mix(0.012, 0.03, d.winded) * size * drawn * alive
+    let gulp = if d.act == DRINK {
+        0.015 * size * max(0.0, wave(r.age * 1.3)) * r.pose.muzzle
+    } else {
+        0.0
+    }
+    organ(mut r, p, BELLY, LOIN, 0usize, 17.0 / size.sqrt(), vec3(0.0, -breath, 0.0), dt)
+    organ(mut r, p, THROAT, NAPE, 1usize, 22.0 / size.sqrt(), vec3(0.0, -gulp - 0.2 * breath, 0.0), dt)
+}
+
+/// Each link of the tail heads where its owner wants it, held back by its own
+/// inertia, by the air and by the ground.
+pub fn tail(mut r: Rig, p: Plan, n: Nature, h: [f32], dt: f32) {
+    let s = r.scale
+    let pose = r.pose
+    let link = p.joint[TAIL + 1usize] - p.joint[TAIL]
+    let long = link.len() * s
+    let hips = r.bone[PELVIS]
+    let mut at = hips.p + turned(hips, (p.joint[TAIL] - p.joint[PELVIS]) * s)
+    let wind = r.velocity * -0.035
+    for i in 0usize..4usize {
+        let along = 0.55 + 0.15 * i.to_f32()
+        let held = yaw(pitch(hips, -pose.tail * along), pose.curl * along + pose.wag * (0.4 + 0.3 * i.to_f32()))
+        let mut goal = turned(held, link.normalize()) + wind
+        if i > 0usize {
+            goal = goal + r.tail[i - 1usize].at * 0.35
+        }
+        goal = (goal - vec3(0.0, pose.limp, 0.0)).normalize()
+        swing(mut r.tail[i], goal, n.tail * (1.0 - 0.12 * i.to_f32()) * mix(1.0, 0.6, pose.limp), 0.38, dt)
+        let mut way = r.tail[i].at.normalize() * long
+        let low = level(r, h, (at + way).xz) + 0.03 * p.height * s
+        if at.y + way.y < low {
+            way = vec3(way.x, low - at.y, way.z).normalize() * long
+            r.tail[i].at = way / long
+        }
+        r.bone[TAIL + i] = aim(at, link, way, hips.z)
+        at = at + way
+    }
+}
+
+test "a spring settles on its anchor and does not trail a steady one" {
+    let mut s = still(vec3(0.0))
+    for i in 1..400 {
+        swing(mut s, vec3(i.to_f32() * 0.1, 0.0, 0.0), 12.0, 0.35, 0.016)
+    }
+    assert (s.at - s.anchor).len() < 0.001
+}

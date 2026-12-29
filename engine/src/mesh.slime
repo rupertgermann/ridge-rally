@@ -1,0 +1,3149 @@
+//! Indexed terrain rings, building materials and the forest canopy.
+
+use sandbox.{Tree, Block, Boulder, Game, ground, mined, foot, fence, biome, climate, region_center}
+
+use crate.valley.{hash, field, ramp}
+
+use crate.frontier.{elevation, Region, current}
+
+use crate.fracture.{Strike, Burst, Piece}
+
+use crate.cavern.{vent, lode}
+
+use sandbox.{vault}
+
+use sandbox.volume.{natural, density, opening}
+
+pub struct Mesh {
+    pub offset: vec2,
+    pub realm: i32,
+    pub vertex: usize,
+    pub index: usize,
+}
+
+pub fn vertex(mut v: [f32], mut m: Mesh, p: vec3, n: vec3, data: vec4) {
+    let i = m.vertex * 10usize
+    v[i] = p.x
+    v[i + 1usize] = p.y
+    v[i + 2usize] = p.z
+    v[i + 3usize] = n.x
+    v[i + 4usize] = n.y
+    v[i + 5usize] = n.z
+    v[i + 6usize] = data.x
+    v[i + 7usize] = data.y
+    v[i + 8usize] = data.z
+    v[i + 9usize] = data.w
+    m.vertex += 1usize
+}
+
+pub fn cell(mut ids: [u32], mut m: Mesh, base: usize, stride: usize) {
+    let i = m.index
+    let a = base.to_u32()
+    let b = a + stride.to_u32()
+    ids[i] = a
+    ids[i + 1usize] = b
+    ids[i + 2usize] = a + 1u32
+    ids[i + 3usize] = a + 1u32
+    ids[i + 4usize] = b
+    ids[i + 5usize] = b + 1u32
+    m.index += 6usize
+}
+
+pub fn quad(mut v: [f32], mut ids: [u32], mut m: Mesh, corner: vec3, u: vec3, w: vec3, n: vec3, kind: f32, tint: f32) {
+    let start = m.vertex
+    vertex(mut v, mut m, corner, n, vec4(kind, tint, 0.0, 0.0))
+    vertex(mut v, mut m, corner + u, n, vec4(kind, tint, 1.0, 0.0))
+    vertex(mut v, mut m, corner + w, n, vec4(kind, tint, 0.0, 1.0))
+    vertex(mut v, mut m, corner + u + w, n, vec4(kind, tint, 1.0, 1.0))
+    cell(mut ids, mut m, start, 2usize)
+}
+
+fn axis(i: usize) -> f32 {
+    let d = i.to_f32() - 348.0
+    let q = max(abs(d) - 192.0, 0.0)
+    d + sign(d) * q * q * 0.038
+}
+
+fn point(v: [f32], i: usize) -> vec3 {
+    let j = i * 10usize
+    vec3(v[j], v[j + 1usize], v[j + 2usize])
+}
+
+// The first 192 metres use the actual simulation grid. Beyond it, spacing
+// increases continuously to cover the horizon without cracks or LOD pops.
+fn terrain(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], far: bool, region: Region) {
+    let width = if far {
+        697usize
+    } else {
+        385usize
+    }
+    for j in 0usize..width {
+        let z = if far {
+            axis(j)
+        } else {
+            j.to_f32() - 192.0
+        }
+        for i in 0usize..width {
+            let x = if far {
+                axis(i)
+            } else {
+                i.to_f32() - 192.0
+            }
+            let inside = far && i > 156usize && i < 540usize && j > 156usize && j < 540usize
+            let mut y = 0.0
+            if !far {
+                y = h[j * 385usize + i]
+            } else if !inside || i == 157usize || i == 539usize || j == 157usize || j == 539usize {
+                y = elevation(region, vec2(x, z))
+            }
+            // The terrain has no conventional UVs. Interpolate two habitat
+            // weights instead, so local soil and snow banks meet gradually.
+            let p = vec2(x, z)
+            let region = if !inside {
+                climate(p + m.offset)
+            } else {
+                vec2(0.0)
+            }
+            vertex(mut v, mut m, vec3(x, y, z), vec3(0.0, 1.0, 0.0), vec4(0.0, 1.0, region))
+        }
+    }
+    for j in 0usize..width {
+        for i in 0usize..width {
+            if far && i > 156usize && i < 540usize && j > 156usize && j < 540usize {
+                continue
+            }
+            let k = j * width + i
+            if i + 1usize < width && j + 1usize < width && !(far && i >= 156usize && i < 540usize && j >= 156usize && j < 540usize) {
+                cell(mut ids, mut m, k, width)
+            }
+            if i == 0usize || j == 0usize || j + 1usize == width || i + 1usize == width {
+                continue
+            }
+            let mid = v[k * 10usize + 1usize]
+            let a = point(v, k - 1usize)
+            let b = point(v, k + 1usize)
+            let c = point(v, k - width)
+            let d = point(v, k + width)
+            let n = cross(d - c, b - a).normalize()
+            let index = k * 10usize
+            v[index + 3usize] = n.x
+            v[index + 4usize] = n.y
+            v[index + 5usize] = n.z
+            let concavity = (a.y + b.y + c.y + d.y - mid * 4.0) / (b.x - a.x + d.z - c.z)
+            v[index + 7usize] = clamp(0.96 - concavity * 1.2, 0.38, 1.16)
+        }
+    }
+}
+
+fn box(mut v: [f32], mut ids: [u32], mut m: Mesh, p: vec3, size: vec3, kind: f32, tint: f32) {
+    let x = vec3(size.x, 0.0, 0.0)
+    let y = vec3(0.0, size.y, 0.0)
+    let z = vec3(0.0, 0.0, size.z)
+    quad(mut v, mut ids, mut m, p, x, z, vec3(0.0, -1.0, 0.0), kind, tint)
+    quad(mut v, mut ids, mut m, p + y, x, z, vec3(0.0, 1.0, 0.0), kind, tint)
+    quad(mut v, mut ids, mut m, p, x, y, vec3(0.0, 0.0, -1.0), kind, tint)
+    quad(mut v, mut ids, mut m, p + z, x, y, vec3(0.0, 0.0, 1.0), kind, tint)
+    quad(mut v, mut ids, mut m, p, z, y, vec3(-1.0, 0.0, 0.0), kind, tint)
+    quad(mut v, mut ids, mut m, p + x, z, y, vec3(1.0, 0.0, 0.0), kind, tint)
+}
+
+// A turned profile records radius, height and finish at each shoulder.
+// Keeping the glass separate prevents the cage material bleeding across it.
+fn turned(mut v: [f32], mut ids: [u32], mut m: Mesh, c: vec3, profile: [vec3], kind: f32, sides: usize) {
+    let first = m.vertex
+    let step = 6.2831853 / sides.to_f32()
+    let turn = vec2(step.cos(), step.sin())
+    let mut arm = vec2(1.0, 0.0)
+    for i in 0usize..sides + 1usize {
+        let base = first + i * profile.len()
+        for j in 0usize..profile.len() {
+            let ring = profile[j]
+            let slope = profile[min(j + 1usize, profile.len() - 1usize)] - profile[j.saturating_sub(1usize)]
+            let n = vec3(arm.x * slope.y, -slope.x, arm.y * slope.y).normalize()
+            let p = c + vec3(arm.x * ring.x, ring.y, arm.y * ring.x)
+            vertex(mut v, mut m, p, n, vec4(kind, ring.z, i.to_f32() / sides.to_f32(), ring.y))
+            if i < sides && j + 1usize < profile.len() {
+                cell(mut ids, mut m, base + j, profile.len())
+            }
+        }
+        arm = vec2(arm.x * turn.x - arm.y * turn.y, arm.y * turn.x + arm.x * turn.y)
+    }
+}
+
+// Carry an octagonal cross section along the bail, guard wires and hemp line.
+pub fn tube(mut v: [f32], mut ids: [u32], mut m: Mesh, first: usize, c: vec3, east: vec3, up: vec3, paint: vec4) {
+    let base = m.vertex
+    let mut a = vec2(1.0, 0.0)
+    for i in 0usize..9usize {
+        let n = east * a.x + up * a.y
+        vertex(mut v, mut m, c + n * paint.z, n, vec4(paint.xy, i.to_f32() * 0.125, paint.w))
+        if base > first && i < 8usize {
+            cell(mut ids, mut m, base - 9usize + i, 9usize)
+        }
+        a = vec2(a.x - a.y, a.y + a.x) * 0.70710678
+    }
+}
+
+pub fn lamp(mut v: [f32], mut ids: [u32], mut m: Mesh, p: vec3) {
+    let c = p + vec3(0.5, 0.0, 0.5)
+    let foot = [vec3(0.0, 0.0, 0.6), vec3(0.151, 0.0, 0.68), vec3(0.166, 0.012, 0.87), vec3(0.166, 0.031, 0.86), vec3(0.14, 0.055, 0.71), vec3(0.14, 0.082, 0.88), vec3(0.151, 0.088, 2.9), vec3(0.151, 0.097, 3.4), vec3(0.0, 0.097, 1.0)]
+    turned(mut v, mut ids, mut m, c, foot, 7.0, 16usize)
+    let globe = [vec3(0.102, 0.097, 0.41), vec3(0.117, 0.117, 0.82), vec3(0.12, 0.19, 1.27), vec3(0.112, 0.309, 1.14), vec3(0.09, 0.396, 0.46)]
+    turned(mut v, mut ids, mut m, c, globe, 8.0, 16usize)
+    let hood = [vec3(0.0, 0.393, 1.0), vec3(0.169, 0.393, 0.76), vec3(0.177, 0.401, 3.4), vec3(0.177, 0.409, 3.6), vec3(0.138, 0.423, 0.79), vec3(0.077, 0.469, 0.84), vec3(0.072, 0.484, 1.25), vec3(0.058, 0.488, 0.59), vec3(0.058, 0.526, 0.54), vec3(0.085, 0.529, 3.23), vec3(0.085, 0.539, 3.46), vec3(0.054, 0.554, 1.0), vec3(0.032, 0.557, 0.86), vec3(0.026, 0.578, 3.21), vec3(0.0, 0.58, 3.18)]
+    turned(mut v, mut ids, mut m, c, hood, 7.0, 16usize)
+    let up = vec3(0.0, 1.0, 0.0)
+    for i in 0usize..6usize {
+        let a = i.to_f32() * 1.04719755
+        let radial = vec3(a.cos(), 0.0, a.sin())
+        let start = m.vertex
+        for j in 0usize..2usize {
+            let w = j.to_f32()
+            let at = c + radial * (0.137 + w * 0.008) + up * (0.094 + w * 0.30)
+            tube(mut v, mut ids, mut m, start, at, radial, cross(up, radial), vec4(7.0, 0.67, 0.01, w))
+        }
+    }
+    for j in 0usize..2usize {
+        let start = m.vertex
+        for i in 0usize..25usize {
+            let a = i.to_f32() * 0.26179939
+            let side = vec3(0.819, 0.0, -0.574)
+            if j == 0usize {
+                let radial = vec3(a.cos(), 0.0, a.sin())
+                let at = c + radial * 0.138 + up * 0.212
+                tube(mut v, mut ids, mut m, start, at, radial, up, vec4(7.0, 3.2, 0.005, 0.0))
+            } else {
+                let radial = side * a.cos() + up * a.sin()
+                let at = c + radial * 0.069 + up * 0.636
+                tube(mut v, mut ids, mut m, start, at, radial, cross(side, up), vec4(7.0, 0.75, 0.009, 0.0))
+            }
+        }
+    }
+}
+
+fn simple_lamp(mut v: [f32], mut ids: [u32], mut m: Mesh, p: vec3) {
+    let c = p + vec3(0.5, 0.0, 0.5)
+    turned(mut v, mut ids, mut m, c, [vec3(0.0, 0.0, 0.55), vec3(0.16, 0.0, 0.67), vec3(0.14, 0.094, 1.7)], 7.0, 8usize)
+    turned(mut v, mut ids, mut m, c, [vec3(0.14, 0.094, 0.65), vec3(0.089, 0.394, 0.87)], 8.0, 8usize)
+    turned(mut v, mut ids, mut m, c, [vec3(0.089, 0.394, 0.63), vec3(0.178, 0.4, 1.4), vec3(0.072, 0.485, 0.7), vec3(0.051, 0.546, 0.8), vec3(0.0, 0.57, 1.2)], 7.0, 8usize)
+}
+
+fn block_pos(b: Block) -> vec3 {
+    vec3(b.x.to_f32(), b.y.to_f32(), b.z.to_f32())
+}
+
+fn furnishing(g: Game, h: [f32], b: Block) -> vec3 {
+    vec3(b.x.to_f32(), foot(g, h, b), b.z.to_f32())
+}
+
+// Closest two lights for shading, closest hearth for stereo sound.
+pub fn lamps(g: Game, h: [f32]) -> [vec4; 3] {
+    let mut pos = [vec4(0.0); 3]
+    let mut hearth = 144.0
+    let mut best = 12000.0
+    let mut second = 12000.0
+    for i in 0usize..g.count.to_usize() {
+        let block = g.blocks[i]
+        if block.kind != 7 && block.kind != 8 {
+            continue
+        }
+        let fire = block.kind == 8
+        let p = furnishing(g, h, block) + vec3(0.5, if fire {
+            0.38
+        } else {
+            0.27
+        }, 0.5)
+        let source = vec4(p, if fire {
+            7.5
+        } else {
+            4.0
+        })
+        let d = dot(p - g.eye, p - g.eye)
+        if fire && d < hearth {
+            hearth = d
+            pos[2] = vec4(p, 1.0)
+        }
+        if d < best {
+            pos[1] = pos[0]
+            second = best
+            best = d
+            pos[0] = source
+        } else if d < second {
+            pos[1] = source
+            second = d
+        }
+    }
+    pos
+}
+
+// Separate the sawn end grain from the bark and ease the rim. A column's
+// radius varies around its circumference, consistently across stacked cells.
+fn piling(mut v: [f32], mut ids: [u32], mut m: Mesh, p: vec3, radius: f32, tint: f32, seed: u32) {
+    let c = p + vec3(0.5, 0.0, 0.5)
+    let up = vec3(0.0, 1.0, 0.0)
+    let mut n = vec3(1.0, 0.0, 0.0)
+    let first = m.vertex
+    for i in 0usize..17usize {
+        let r = radius * (0.974 + hash(seed + (i % 16usize).to_u32()) * 0.041)
+        let edge = c + n * r
+        let u = i.to_f32() / 16.0
+        let damp = mix(0.56, 1.0, ramp(-0.23, 0.65, p.y))
+        vertex(mut v, mut m, edge, n, vec4(2.0, tint * damp, u, p.y))
+        vertex(mut v, mut m, edge + up * 0.992, n, vec4(2.0, tint, u, p.y + 0.992))
+        vertex(mut v, mut m, edge + up - n * 0.009, (n + up).normalize(), vec4(2.0, tint, u, p.y + 1.0))
+        for j in 0usize..2usize {
+            let dy = j.to_f32()
+            let face = up * (2.0 * dy - 1.0)
+            vertex(mut v, mut m, c + up * dy, face, vec4(2.0, tint, 0.5, 0.5))
+            vertex(mut v, mut m, edge + up * dy - n * (0.009 * dy), face, vec4(2.0, tint, vec2(0.5) + n.xz * 0.5))
+        }
+        if i != 0usize {
+            let base = first + 7usize * (i - 1usize)
+            cell(mut ids, mut m, base, 7usize)
+            cell(mut ids, mut m, base + 1usize, 7usize)
+            cell(mut ids, mut m, base + 3usize, 7usize)
+            cell(mut ids, mut m, base + 5usize, 7usize)
+        }
+        n = vec3(n.x * 0.92387953 - n.z * 0.38268343, 0.0, n.z * 0.92387953 + n.x * 0.38268343)
+    }
+}
+
+// Three turns finish the line on the inboard tangent of the post.
+fn lashing(mut v: [f32], mut ids: [u32], mut m: Mesh, c: vec3, side: f32) {
+    let first = m.vertex
+    for i in 0usize..85usize {
+        let t = i.to_f32() / 84.0
+        let a = 18.849556 * t
+        let radial = vec3(side * a.cos(), 0.0, a.sin())
+        let tuck = 0.055 * (1.0 - ramp(0.0, 0.053, min(t, 1.0 - t)))
+        let center = c + radial * (0.212 - tuck) + vec3(0.0, 0.759 + 0.165 * t, 0.0)
+        let up = vec3(side * a.sin() * 0.041, 1.0, -a.cos() * 0.041).normalize()
+        tube(mut v, mut ids, mut m, first, center, radial, up, vec4(19.0, 0.9, 0.028, t))
+    }
+}
+
+fn mooring(mut v: [f32], mut ids: [u32], mut m: Mesh, c: vec3, side: f32, slack: f32) {
+    let first = m.vertex
+    for i in 0usize..25usize {
+        let t = i.to_f32() / 24.0
+        let center = c + vec3(side * 0.212, 0.841 - 4.0 * slack * t * (1.0 - t), -4.0 * t)
+        let slope = vec3(0.0, 1.0, slack * (2.0 * t - 1.0)).normalize()
+        tube(mut v, mut ids, mut m, first, center, vec3(1.0, 0.0, 0.0), slope, vec4(19.0, 1.0, 0.027, t))
+    }
+}
+
+// The inner rows lie on a flat face. The outer rows share the adjacent
+// faces' positions and normals, so even a shallow bevel catches skylight.
+fn eased(mut v: [f32], mut ids: [u32], mut m: Mesh, center: vec3, size: vec3, radius: f32, kind: f32, tint: f32, grain: f32) {
+    let axes = [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)]
+    let half = size * 0.5
+    let core = half - vec3(radius)
+    let signs = [-1.0, -1.0, 1.0, 1.0]
+    let edge = [-1.0, 0.0, 0.0, 1.0]
+    for k in 0usize..6usize {
+        let face = k / 2usize
+        let out = axes[face] * ((k % 2usize).to_f32() * 2.0 - 1.0)
+        let u = axes[(face + 1usize) % 3usize]
+        let w = axes[(face + 2usize) % 3usize]
+        let first = m.vertex
+        for j in 0usize..4usize {
+            for i in 0usize..4usize {
+                let n = (out + u * edge[i] + w * edge[j]).normalize()
+                let local = (out + u * signs[i] + w * signs[j]) * core + n * radius
+                let normalized = (local + half) / size
+                let mut uv = vec2(dot(normalized, u), dot(normalized, w))
+                if face == 2usize && kind == 3.0 || face == 0usize && kind == 6.0 {
+                    uv = uv.yx
+                }
+                if grain > 1.0 {
+                    // Across and along the fibres in metres. Offset each sawn board
+                    // independently, while carrying the grain over its bevel.
+                    let along = if size.x >= size.z {
+                        local.x
+                    } else {
+                        local.z
+                    }
+                    let across = if size.x >= size.z {
+                        local.z
+                    } else {
+                        local.x
+                    }
+                    let end = if size.x >= size.z {
+                        face == 0usize
+                    } else {
+                        face == 2usize
+                    }
+                    if end {
+                        uv = vec2(grain + across, grain * 4.1 + local.y * 13.0)
+                    } else {
+                        uv = vec2(grain + across - local.y, grain * 4.1 + along)
+                    }
+                }
+                vertex(mut v, mut m, center + local, n, vec4(kind, tint, uv))
+                if i < 3usize && j < 3usize {
+                    cell(mut ids, mut m, first + j * 4usize + i, 4usize)
+                }
+            }
+        }
+    }
+}
+
+fn cleat(mut v: [f32], mut ids: [u32], mut m: Mesh, at: vec3) {
+    eased(mut v, mut ids, mut m, at + vec3(0.0, 0.01, 0.0), vec3(0.111, 0.028, 0.226), 0.009, 7.0, 0.64, 0.0)
+    let leg = [vec3(0.036, 0.024, 1.05), vec3(0.023, 0.043, 0.78), vec3(0.021, 0.095, 1.16)]
+    for j in 0usize..2usize {
+        turned(mut v, mut ids, mut m, at + vec3(0.0, 0.0, j.to_f32() * 0.112 - 0.056), leg, 7.0, 10usize)
+    }
+    // Taper the two horns and turn their tips up to keep a hitch in place.
+    let first = m.vertex
+    for j in 0usize..19usize {
+        let t = (j.to_f32() - 9.0) / 9.0
+        let center = at + vec3(0.0, 0.096 + 0.023 * t * t, t * 0.185)
+        let r = if abs(t) == 1.0 {
+            0.0
+        } else {
+            0.027 - 0.009 * abs(t)
+        }
+        tube(mut v, mut ids, mut m, first, center, vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec4(7.0, 1.25, r, 0.0))
+    }
+}
+
+// The painter lies on the last course of planks, with its free end running
+// up under the aft horn of the port cleat on the preceding course.
+fn painter(mut v: [f32], mut ids: [u32], mut m: Mesh) {
+    let first = m.vertex
+    let up = vec3(0.0, 1.0, 0.0)
+    for j in 0usize..129usize {
+        let t = j.to_f32() / 128.0
+        let a = t * 25.132741
+        let r = 0.128 + 0.18 * t
+        let radial = vec3(-a.cos(), 0.0, a.sin())
+        let p = vec3(-6.54, 1.017, -19.5) + radial * r * vec3(1.0, 1.0, 1.15)
+        let drift = vec3(0.022 * a.sin(), 0.0, 0.012 * (a * 3.0).sin())
+        let width = if j == 0usize {
+            0.0
+        } else {
+            0.017
+        }
+        tube(mut v, mut ids, mut m, first, p + drift, radial, up, vec4(19.0, 0.83, width, t * (0.81 + 0.61 * t)))
+    }
+    for j in 1usize..17usize {
+        let t = j.to_f32() / 16.0
+        let sag = (3.14159265 * t).sin()
+        let p = vec3(-6.848 + 0.084 * sag, 1.017 + 0.048 * ramp(0.60, 0.99, t), -19.5 + 0.94 * t)
+        tube(mut v, mut ids, mut m, first, p, vec3(-1.0, 0.0, 0.0), up, vec4(19.0, 0.83, 0.017, 1.42 + 0.235 * t))
+    }
+}
+
+fn deck(mut v: [f32], mut ids: [u32], mut m: Mesh, row: usize, halves: i32) {
+    let z = -7.5 - row.to_f32()
+    let length = if halves == 3 {
+        2.0
+    } else {
+        1.0
+    }
+    let x = if halves == 1 {
+        -6.5
+    } else if halves == 2 {
+        -5.5
+    } else {
+        -6.0
+    }
+    let seed = row.to_u32() * 113u32 + 73u32
+    let supports = [x - length * 0.5 + 0.132, x, x + length * 0.5 - 0.132]
+    for i in 0usize..3usize {
+        if i == 1usize && halves != 3 {
+            continue
+        }
+        eased(mut v, mut ids, mut m, vec3(supports[i], 0.803, z), vec3(0.135, 0.23, 0.999), 0.006, 3.0, 0.63, 4.0 + i.to_f32())
+    }
+    if row % 4usize == 0usize {
+        eased(mut v, mut ids, mut m, vec3(x, 0.578, z), vec3(length, 0.225, 0.22), 0.009, 3.0, 0.66, 4.3)
+    }
+    if row == 11usize {
+        if halves != 2 {
+            cleat(mut v, mut ids, mut m, vec3(supports[0], 1.0, z))
+        }
+        if halves != 1 {
+            cleat(mut v, mut ids, mut m, vec3(supports[2], 1.0, z))
+        }
+    }
+    let nail = [vec3(0.016, -0.001, 0.26), vec3(0.012, 0.002, 0.53), vec3(0.009, 0.004, 1.34), vec3(0.0, 0.004, 1.12)]
+    for i in 0usize..5usize {
+        let key = seed + i.to_u32() * 16u32
+        let top = 0.997 + hash(key) * 0.005
+        let mid = z - 0.4 + i.to_f32() * 0.2
+        let center = vec3(x, top - 0.042, mid)
+        let span = vec3(length + hash(key + 1u32) * 0.016, 0.084, 0.191 + hash(key + 2u32) * 0.004)
+        let tint = 0.77 + hash(key + 3u32) * 0.32
+        eased(mut v, mut ids, mut m, center, span, 0.0065, 3.0, tint, 5.0 + hash(key + 4u32) * 8.0)
+        for j in 0usize..6usize {
+            if j / 2usize == 1usize && halves != 3 {
+                continue
+            }
+            let jitter = (hash(key + j.to_u32() + 5u32) - 0.5) * 0.018
+            let at = vec3(supports[j / 2usize] + jitter, top, mid - 0.054 + (j % 2usize).to_f32() * 0.108)
+            turned(mut v, mut ids, mut m, at, nail, 7.0, 7usize)
+        }
+    }
+}
+
+// Saw a member along its actual grain, including diagonal braces. Four
+// stations soften the ends and the eight-sided section cuts each long edge.
+pub fn timber(mut v: [f32], mut ids: [u32], mut m: Mesh, center: vec3, length: vec3, width: vec3, depth: f32, tint: f32) {
+    let axis = length.normalize()
+    let side = width.normalize()
+    let out = cross(axis, side)
+    let half = length.len() * 0.5
+    let w = width.len() * 0.5
+    let h = depth * 0.5
+    let cut = min(0.008, min(w, h) * 0.23)
+    let span = vec2(w - cut, h - cut)
+    let dirs = [vec2(0.0, -1.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(-1.0, 0.0)]
+    let marks = [-half, -half + cut, half - cut, half]
+    let origin = m.vertex
+    let grain = 5.0 + 3.5 * (center.x * 31.4 + center.y * 1.83 + center.z * 7.5).sin()
+    for j in 0usize..4usize {
+        let edge = j == 0usize || j == 3usize
+        let sign = if j < 2usize {
+            -1.0
+        } else {
+            1.0
+        }
+        for i in 0usize..9usize {
+            let k = i / 2usize % 4usize
+            let neighbor = if i % 2usize == 0usize {
+                3usize
+            } else {
+                1usize
+            }
+            let d = dirs[k]
+            let corner = d + dirs[(k + neighbor) % 4usize]
+            let normal = side * d.x + out * d.y
+            let rim = if edge {
+                (normal + axis * sign).normalize()
+            } else {
+                normal
+            }
+            let xy = span * corner
+            let shift = side * xy.x + out * xy.y
+            let point = center + axis * marks[j] + shift + (rim - axis * dot(rim, axis)) * cut
+            let along = dot(shift, side * -d.y + out * d.x)
+            let uv = vec2(grain + along, grain * 3.46 + marks[j])
+            vertex(mut v, mut m, point, rim, vec4(3.0, tint, uv))
+            if j > 0usize && i < 8usize {
+                let base = origin + (j - 1usize) * 9usize + i
+                face(mut ids, mut m, base, base + 1usize, base + 9usize)
+                face(mut ids, mut m, base + 1usize, base + 10usize, base + 9usize)
+            }
+        }
+    }
+    for j in 0usize..2usize {
+        let sign = j.to_f32() * 2.0 - 1.0
+        let base = m.vertex
+        let end = center + length * (0.5 * sign)
+        vertex(mut v, mut m, end, axis * sign, vec4(3.0, tint * 0.88, grain, grain))
+        for i in 0usize..9usize {
+            let p = point(v, origin + j * 27usize + i)
+            let delta = p - end
+            let uv = vec2(grain + dot(delta, side), grain + dot(delta, out) * 12.0)
+            vertex(mut v, mut m, p, axis * sign, vec4(3.0, tint * 0.88, uv))
+            if i > 0usize {
+                face(mut ids, mut m, base, base + i + 1usize - j, base + i + j)
+            }
+        }
+    }
+}
+
+// A low domed nail with a countersunk iron rim.
+pub fn fastener(mut v: [f32], mut ids: [u32], mut m: Mesh, p: vec3, n: vec3, radius: f32, tint: f32) {
+    let across = if abs(n.x) < 0.5 {
+        vec3(1.0, 0.0, 0.0)
+    } else {
+        vec3(0.0, 0.0, 1.0)
+    }
+    let side = cross(n, across)
+    let first = m.vertex
+    vertex(mut v, mut m, p + n * (radius * 0.37), n, vec4(7.0, tint, 0.5, 0.5))
+    let mut dir = vec2(1.0, 0.0)
+    for i in 0usize..8usize {
+        let radial = across * dir.x + side * dir.y
+        let base = first + 1usize + i * 2usize
+        let next = first + 1usize + (i + 1usize) % 8usize * 2usize
+        let top = p + (radial * 0.74 + n * 0.28) * radius
+        vertex(mut v, mut m, top, (radial * 0.35 + n).normalize(), vec4(7.0, tint, dir))
+        vertex(mut v, mut m, p + radial * radius, radial, vec4(7.0, tint * 0.45, dir))
+        face(mut ids, mut m, first, base, next)
+        face(mut ids, mut m, base, base + 1usize, next)
+        face(mut ids, mut m, next, base + 1usize, next + 1usize)
+        dir = vec2(dir.x - dir.y, dir.x + dir.y) * 0.70710678
+    }
+}
+
+fn rails(mut v: [f32], mut ids: [u32], mut m: Mesh, c: vec3, mask: i32, tint: f32, fine: bool, preview: bool) {
+    let up = vec3(0.0, 1.0, 0.0)
+    let x = vec3(1.0, 0.0, 0.0)
+    let z = vec3(0.0, 0.0, 1.0)
+    let mat = if preview {
+        9.0
+    } else {
+        3.0
+    }
+    if fine {
+        timber(mut v, mut ids, mut m, c + up * 0.49, up * 0.98, x * 0.154, 0.154, tint * 0.85)
+        eased(mut v, mut ids, mut m, c + up * 0.976, vec3(0.168, 0.048, 0.168), 0.012, 3.0, tint * 1.12, 2.47)
+        eased(mut v, mut ids, mut m, c + up * 0.922, vec3(0.161, 0.032, 0.161), 0.004, 7.0, 0.95, 0.0)
+    } else {
+        box(mut v, mut ids, mut m, c - vec3(0.08, 0.0, 0.08), vec3(0.16, 1.0, 0.16), mat, tint * 0.82)
+    }
+    for i in 0usize..2usize {
+        let along = if i == 0usize {
+            x
+        } else {
+            z
+        }
+        let across = if i == 0usize {
+            z
+        } else {
+            x
+        }
+        let ends = if i == 0usize {
+            mask & 3
+        } else {
+            mask / 4
+        }
+        if ends == 0 {
+            continue
+        }
+        let lo = if ends & 1 != 0 {
+            -0.5
+        } else {
+            0.06
+        }
+        let hi = if ends & 2 != 0 {
+            0.5
+        } else {
+            -0.06
+        }
+        for j in 0usize..2usize {
+            let at = c + up * (0.4 + j.to_f32() * 0.38)
+            let mid = at + along * ((hi + lo) * 0.5)
+            let size = along * (hi - lo)
+            if fine {
+                timber(mut v, mut ids, mut m, mid, size, up * 0.118, 0.074, tint)
+                for k in 0usize..2usize {
+                    let n = across * (k.to_f32() * 2.0 - 1.0)
+                    fastener(mut v, mut ids, mut m, at + n * 0.077, n, 0.018, 1.23)
+                }
+            } else {
+                let span = size + up * 0.118 + across * 0.074
+                box(mut v, mut ids, mut m, mid - span * 0.5, span, mat, tint)
+            }
+        }
+    }
+}
+
+// A low, uneven crown of fieldstones beds the ends of the firewood.
+fn hearth_stone(mut v: [f32], mut ids: [u32], mut m: Mesh, at: vec3, across: vec3, key: u32) {
+    let along = vec3(-across.z, 0.0, across.x)
+    let high = 0.117 + 0.073 * hash(key)
+    let shade = 0.53 + 0.47 * hash(key + 2u32)
+    let widths = [0.81, 1.0, 0.84, 0.42]
+    let heights = [0.0, 0.33, 0.84, 0.98]
+    let first = m.vertex
+    for i in 0usize..7usize {
+        let a = i.to_f32() * 0.897598 + hash(key + 5u32) * 0.7
+        let dir = across * a.cos() + along * a.sin()
+        let reach = (across * (0.089 * a.cos()) + along * (0.109 * a.sin())) * (0.91 + 0.18 * hash(key + i.to_u32()))
+        for j in 0usize..4usize {
+            let t = heights[j]
+            let top = t * high * (0.91 + 0.1 * hash(key + i.to_u32() + 11u32))
+            let p = at + reach * widths[j] + vec3(0.0, top, 0.0)
+            let n = (dir * (1.0 - t * 0.89) + vec3(0.0, t * t - 0.21, 0.0)).normalize()
+            vertex(mut v, mut m, p, n, vec4(4.0, shade * (0.51 + t * 0.6), 0.0, 0.0))
+            let cur = first + i * 4usize + j
+            let next = first + (i + 1usize) % 7usize * 4usize + j
+            if j < 3usize {
+                face(mut ids, mut m, cur, cur + 1usize, next)
+                face(mut ids, mut m, next, cur + 1usize, next + 1usize)
+            } else if i > 0usize && i < 6usize {
+                face(mut ids, mut m, first + 3usize, next, cur)
+                face(mut ids, mut m, first, cur - 3usize, next - 3usize)
+            }
+        }
+    }
+}
+
+fn firewood(mut v: [f32], mut ids: [u32], mut m: Mesh, at: vec3, dir: vec3, key: u32) {
+    let y = vec3(0.0, 1.0, 0.0)
+    let side = cross(dir, y)
+    let half = 0.283 + hash(key) * 0.041
+    let r = 0.051 + hash(key + 3u32) * 0.011
+    let first = m.vertex
+    let burn = [0.66, 0.29, 0.12, 0.36, 0.62]
+    for i in 0usize..10usize {
+        let a = i.to_f32() * 0.698132
+        let n = y * a.sin() + side * a.cos()
+        let radius = r * (0.96 + 0.099 * hash(key + (i % 9usize).to_u32()))
+        for j in 0usize..5usize {
+            let t = j.to_f32() * 0.5 - 1.0
+            let p = at + n * radius + dir * (t * half)
+            vertex(mut v, mut m, p, n, vec4(2.0, burn[j], a * 0.159155, t * half))
+            if j < 4usize && i < 9usize {
+                cell(mut ids, mut m, first + i * 5usize + j, 5usize)
+            }
+        }
+    }
+    for j in 0usize..2usize {
+        let n = dir * (j.to_f32() * 2.0 - 1.0)
+        let end = at + n * half
+        let origin = m.vertex
+        vertex(mut v, mut m, end, n, vec4(3.0, 0.68, 2.0, 0.5))
+        for i in 0usize..9usize {
+            let p = point(v, first + i * 5usize + j * 4usize)
+            vertex(mut v, mut m, p, n, vec4(3.0, 0.49, 2.0 + p.y - end.y, dot(p - end, side) * 8.0))
+            let a = origin + i + 1usize
+            let b = origin + (i + 1usize) % 9usize + 1usize
+            face(mut ids, mut m, origin, a, b)
+        }
+    }
+}
+
+fn flame(mut v: [f32], mut ids: [u32], mut m: Mesh, foot: vec3, size: vec2, seed: u32, fine: bool) {
+    let lean = bearing(seed) * (0.077 + hash(seed + 3u32) * 0.044)
+    let heat = 0.68 + 0.62 * hash(seed + 2u32)
+    let sides = if fine {
+        7usize
+    } else {
+        4usize
+    }
+    let steps = if fine {
+        6usize
+    } else {
+        2usize
+    }
+    let turn = if fine {
+        vec2(0.6234898, 0.7818315)
+    } else {
+        vec2(0.0, 1.0)
+    }
+    let bends = [0.0, 0.502, 0.507, 0.139, -0.016, 0.363]
+    let widths = [0.82, 0.995, 0.639, 0.249, 0.187, 0.174]
+    let first = m.vertex
+    for j in 0usize..steps {
+        let t = j.to_f32() / steps.to_f32()
+        let ring = if fine {
+            j
+        } else {
+            j * 3usize
+        }
+        let at = foot + vec3(0.0, t * size.y, 0.0) + lean * bends[ring]
+        let radius = size.x * widths[ring]
+        let mut dir = vec2(1.0, t * 1.91).normalize()
+        for i in 0usize..sides + 1usize {
+            let u = i.to_f32() / sides.to_f32()
+            let n = vec3(dir.x, 0.0, dir.y)
+            let p = at + n * radius
+            vertex(mut v, mut m, p, n, vec4(37.0, heat, u, t))
+            dir = vec2(dir.x * turn.x - dir.y * turn.y, dir.y * turn.x + dir.x * turn.y)
+            if i < sides {
+                let base = first + j * (sides + 1usize) + i
+                if j + 1usize < steps {
+                    cell(mut ids, mut m, base, sides + 1usize)
+                } else {
+                    face(mut ids, mut m, base, first + steps * (sides + 1usize), base + 1usize)
+                }
+            }
+        }
+    }
+    let tip = foot + vec3(0.0, size.y, 0.0) + lean * 0.934
+    vertex(mut v, mut m, tip, vec3(0.0, 1.0, 0.0), vec4(37.0, heat, 0.5, 1.0))
+}
+
+// A stationary seed and four UV corners define a moving particle. Its
+// position and angular motion are evaluated in the scene vertex pass.
+fn mote(mut v: [f32], mut ids: [u32], mut m: Mesh, at: vec3, seed: u32, kind: f32, size: f32) {
+    let phase = vec3(hash(seed + 2u32), hash(seed + 7u32), size)
+    quad(mut v, mut ids, mut m, at, vec3(0.0), vec3(0.0), phase, kind, hash(seed))
+}
+
+fn campfire(mut v: [f32], mut ids: [u32], mut m: Mesh, c: vec3, seed: u32, fine: bool) {
+    let up = vec3(0.0, 1.0, 0.0)
+    if fine {
+        for i in 0usize..18usize {
+            let k = seed + i.to_u32() * 781u32
+            mote(mut v, mut ids, mut m, c + up * 0.36 + bearing(k) * 0.106, k, 38.0, 0.003 + hash(k + 24u32) * 0.006)
+        }
+        let bed = [vec3(0.0, 0.0, 0.19), vec3(0.373, 0.0, 0.25), vec3(0.349, 0.064, 0.23), vec3(0.0, 0.091, 0.18)]
+        turned(mut v, mut ids, mut m, c, bed, 4.0, 16usize)
+        for i in 0usize..12usize {
+            let k = seed + i.to_u32() * 61u32
+            let a = i.to_f32() * 0.5235988 + hash(seed) + 0.035 * hash(k)
+            let n = vec3(a.cos(), 0.0, a.sin())
+            hearth_stone(mut v, mut ids, mut m, c + n * (0.373 + 0.017 * hash(k + 4u32)), n, k)
+        }
+        let east = bearing(seed)
+        let north = cross(east, up)
+        for i in 0usize..4usize {
+            let dir = if i < 2usize {
+                east
+            } else {
+                north
+            }
+            let step = if i < 2usize {
+                0.122
+            } else {
+                0.231
+            }
+            let shift = (i % 2usize).to_f32() * 0.272 - 0.136
+            firewood(mut v, mut ids, mut m, c + up * step + cross(dir, up) * shift, dir, seed + i.to_u32() * 73u32)
+        }
+        for i in 0usize..24usize {
+            let k = seed + i.to_u32() * 37u32
+            let p = c + bearing(k) * (0.296 * hash(k + 9u32)) + up * 0.092
+            let hot = i % 3usize != 0usize
+            let material = if hot {
+                8.0
+            } else {
+                4.0
+            }
+            let tint = if hot {
+                0.23 + hash(k) * 0.51
+            } else {
+                0.19
+            }
+            let s = vec3(0.041, 0.029, 0.058) * (0.53 + hash(k + 5u32))
+            box(mut v, mut ids, mut m, p - s * 0.5, s, material, tint)
+        }
+    } else {
+        let bed = [vec3(0.46, 0.0, 0.41), vec3(0.476, 0.109, 0.64), vec3(0.34, 0.133, 0.81), vec3(0.0, 0.09, 0.22)]
+        turned(mut v, mut ids, mut m, c, bed, 4.0, 10usize)
+        box(mut v, mut ids, mut m, c + vec3(-0.301, 0.091, -0.071), vec3(0.61, 0.102, 0.142), 2.0, 0.38)
+        box(mut v, mut ids, mut m, c + vec3(-0.071, 0.185, -0.301), vec3(0.142, 0.102, 0.61), 2.0, 0.52)
+    }
+    let count = if fine {
+        13usize
+    } else {
+        4usize
+    }
+    let mut radial = bearing(seed + 7u32)
+    for i in 0usize..count {
+        let k = seed + i.to_u32() * 89u32
+        let r = i.to_f32() / count.to_f32()
+        let at = c + up * 0.088 + radial * (r * 0.234)
+        radial = cross(up, radial) * 0.6754903 - radial * 0.7373689
+        let rise = (0.72 - r * 0.42) * (0.79 + hash(k + 4u32) * 0.21)
+        let radius = (0.14 - 0.069 * r) * (0.78 + hash(k) * 0.34)
+        flame(mut v, mut ids, mut m, at, vec2(radius, rise), k, fine)
+    }
+}
+
+fn crate_box(mut v: [f32], mut ids: [u32], mut m: Mesh, c: vec3, tint: f32, fine: bool) {
+    let up = vec3(0.0, 1.0, 0.0)
+    let x = vec3(1.0, 0.0, 0.0)
+    let z = vec3(0.0, 0.0, 1.0)
+    box(mut v, mut ids, mut m, c - vec3(0.416, 0.0, 0.416), vec3(0.832, 0.945, 0.832), 3.0, tint * 0.74)
+    if !fine {
+        for i in 0usize..2usize {
+            box(mut v, mut ids, mut m, c + vec3(-0.48, i.to_f32() * 0.89, -0.48), vec3(0.96, 0.11, 0.96), 3.0, tint * 1.18)
+        }
+        return
+    }
+    // Recess the lid inside the top frame so the next crate stacks flush.
+    for i in 0usize..5usize {
+        let mid = c + vec3(0.0, 0.962, (i.to_f32() - 2.0) * 0.163)
+        timber(mut v, mut ids, mut m, mid, x * 0.816, z * 0.158, 0.05, tint)
+    }
+    for i in 0usize..4usize {
+        let n = [x, z, -x, -z][i]
+        let right = cross(up, n)
+        let p = c + n * 0.445
+        let corner = p + right * 0.406
+        timber(mut v, mut ids, mut m, corner - n * 0.018 + up * 0.5, up * 0.798, right * 0.142, 0.106, tint)
+        for j in 0usize..2usize {
+            let rail = p + up * (0.055 + 0.89 * j.to_f32()) - right * 0.035
+            timber(mut v, mut ids, mut m, rail, right * 0.888, up * 0.11, 0.069, tint * 1.16)
+            for k in 0usize..2usize {
+                let bolt = rail + right * (k.to_f32() - 0.5) * 0.78
+                fastener(mut v, mut ids, mut m, bolt + n * 0.0345, n, 0.02, 1.43)
+            }
+        }
+        let brace = (right + up).normalize()
+        let mid = p + up * 0.5 + n * 0.007
+        timber(mut v, mut ids, mut m, mid, brace * 0.992, cross(brace, n) * 0.114, 0.044, tint * 1.24)
+        for j in 0usize..2usize {
+            let at = mid + brace * (j.to_f32() - 0.5) * 0.88
+            fastener(mut v, mut ids, mut m, at + n * 0.022, n, 0.015, 1.28)
+        }
+    }
+    let lock = c + vec3(0.0, 0.904, 0.479)
+    eased(mut v, mut ids, mut m, lock, vec3(0.085, 0.146, 0.016), 0.006, 7.0, 0.87, 0.0)
+    fastener(mut v, mut ids, mut m, lock + vec3(0.0, -0.032, 0.008), z, 0.027, 3.25)
+}
+
+fn planter(mut v: [f32], mut ids: [u32], mut m: Mesh, c: vec3, tint: f32, seed: u32, fine: bool) {
+    let x = vec3(1.0, 0.0, 0.0)
+    let y = vec3(0.0, 1.0, 0.0)
+    let z = vec3(0.0, 0.0, 1.0)
+    if fine {
+        timber(mut v, mut ids, mut m, c + y * 0.049, x * 0.89, z * 0.432, 0.066, tint * 0.59)
+        for i in 0usize..2usize {
+            let side = i.to_f32() * 2.0 - 1.0
+            let mid = c + side * z * 0.224
+            let end = c + side * x * 0.432
+            for j in 0usize..3usize {
+                let at = mid + y * (0.095 + j.to_f32() * 0.121)
+                timber(mut v, mut ids, mut m, at, x * 0.906, y * 0.117, 0.036, tint * (0.73 + j.to_f32() * 0.095))
+            }
+            timber(mut v, mut ids, mut m, mid + y * 0.42, x * 0.968, z * 0.078, 0.052, tint * 1.26)
+            timber(mut v, mut ids, mut m, end + y * 0.21, z * 0.412, y * 0.405, 0.05, tint)
+            timber(mut v, mut ids, mut m, end + side * x * 0.011 + y * 0.42, z * 0.369, x * 0.082, 0.052, tint * 1.16)
+            for k in 0usize..2usize {
+                let post = mid + x * ((k.to_f32() - 0.5) * 0.824)
+                timber(mut v, mut ids, mut m, post + y * 0.198, y * 0.396, x * 0.099, 0.071, tint * 1.12)
+                for j in 0usize..2usize {
+                    let at = post + y * (0.091 + j.to_f32() * 0.245) + z * (side * 0.0355)
+                    fastener(mut v, mut ids, mut m, at, z * side, 0.014, 1.2)
+                }
+            }
+        }
+    } else {
+        box(mut v, mut ids, mut m, c - vec3(0.46, 0.0, 0.248), vec3(0.92, 0.4, 0.496), 3.0, tint)
+        box(mut v, mut ids, mut m, c + vec3(-0.484, 0.39, -0.263), vec3(0.968, 0.056, 0.526), 3.0, tint * 1.24)
+    }
+    let soil = if fine {
+        0.374
+    } else {
+        0.427
+    }
+    box(mut v, mut ids, mut m, c + vec3(-0.411, soil, -0.207), vec3(0.822, 0.024, 0.414), 5.0, 0.39)
+    let plants = if fine {
+        16usize
+    } else {
+        7usize
+    }
+    for i in 0usize..plants {
+        let key = seed + i.to_u32() * 41u32
+        let lavender = i % 3usize == 1usize
+        let id = if lavender {
+            6
+        } else {
+            5
+        }
+        let row = if lavender {
+            -0.075
+        } else {
+            0.079
+        }
+        let at = c + vec3((hash(key) - 0.5) * 0.738, 0.378, row + (hash(key + 1u32) - 0.5) * 0.114)
+        let s = if lavender {
+            0.38
+        } else {
+            0.24
+        }
+        let size = s + 0.144 * hash(key + 2u32)
+        let flip = if i % 2usize == 0usize {
+            1.0
+        } else {
+            -1.0
+        }
+        card(mut v, mut ids, mut m, id, at, vec2(size * 0.86, size), 1.08 + hash(key + 3u32) * 0.23, flip)
+        if fine {
+            for j in 0usize..4usize {
+                let dir = bearing(key + 5u32 + j.to_u32() * 2u32)
+                blade(mut v, mut ids, mut m, at, dir, vec3(0.018, size * 0.49, 0.109), 0.77)
+            }
+        }
+    }
+}
+
+fn workbench(mut v: [f32], mut ids: [u32], mut m: Mesh, c: vec3, tint: f32, fine: bool, preview: bool) {
+    let x = vec3(1.0, 0.0, 0.0)
+    let y = vec3(0.0, 1.0, 0.0)
+    let z = vec3(0.0, 0.0, 1.0)
+    let mat = if preview {
+        9.0
+    } else {
+        3.0
+    }
+    for i in 0usize..2usize {
+        let side = i.to_f32() * 2.0 - 1.0
+        let end = c + x * (side * 0.372)
+        for k in 0usize..2usize {
+            let leg = end + z * ((k.to_f32() - 0.5) * 0.514)
+            if fine {
+                timber(mut v, mut ids, mut m, leg + y * 0.413, y * 0.826, x * 0.12, 0.12, tint * 0.78)
+                eased(mut v, mut ids, mut m, leg + y * 0.051, vec3(0.127, 0.049, 0.127), 0.004, 7.0, 0.89, 0.0)
+            } else {
+                box(mut v, mut ids, mut m, leg - vec3(0.06, 0.0, 0.06), vec3(0.12, 0.83, 0.12), mat, tint * 0.81)
+            }
+        }
+        if fine {
+            let n = z * side
+            let apron = c + y * 0.748 + n * 0.297
+            timber(mut v, mut ids, mut m, apron, x * 0.886, y * 0.136, 0.087, tint * 0.97)
+            timber(mut v, mut ids, mut m, end + y * 0.212, z * 0.622, y * 0.087, 0.116, tint * 0.84)
+            for j in 0usize..2usize {
+                let at = apron + n * 0.0435 + x * ((j.to_f32() - 0.5) * 0.744)
+                fastener(mut v, mut ids, mut m, at, n, 0.022, 1.18)
+            }
+        }
+    }
+    if !fine {
+        box(mut v, mut ids, mut m, c + vec3(-0.5, 0.815, -0.36), vec3(1.0, 0.105, 0.72), mat, tint * 1.2)
+        box(mut v, mut ids, mut m, c + vec3(-0.424, 0.208, -0.201), vec3(0.848, 0.062, 0.402), mat, tint)
+        return
+    }
+    for i in 0usize..5usize {
+        let shift = i.to_f32() - 2.0
+        timber(mut v, mut ids, mut m, c + vec3(0.0, 0.868, 0.144 * shift), x * 0.999, z * 0.141, 0.104, tint * (1.18 + shift * 0.083))
+        if i > 0usize && i < 4usize {
+            timber(mut v, mut ids, mut m, c + vec3(0.0, 0.281, 0.127 * shift), x * 0.876, z * 0.122, 0.056, tint * 0.75)
+        }
+    }
+    // A mallet, brass carpenter's square and a front vise with a sliding bar.
+    let along = vec3(0.8, 0.0, -0.6)
+    let across = cross(along, y)
+    let at = c + vec3(0.104, 0.952, -0.036)
+    timber(mut v, mut ids, mut m, at, along * 0.431, y * 0.046, 0.037, 1.47)
+    let mallet = at + along * 0.17
+    timber(mut v, mut ids, mut m, mallet, across * 0.213, y * 0.066, 0.082, 0.59)
+    for i in 0usize..2usize {
+        let band = mallet + across * ((i.to_f32() - 0.5) * 0.152)
+        timber(mut v, mut ids, mut m, band, across * 0.017, y * 0.069, 0.085, 0.26)
+    }
+    eased(mut v, mut ids, mut m, c + vec3(-0.214, 0.926, -0.198), vec3(0.389, 0.012, 0.037), 0.003, 7.0, 2.94, 0.0)
+    eased(mut v, mut ids, mut m, c + vec3(-0.38, 0.934, -0.044), vec3(0.06, 0.027, 0.328), 0.003, 7.0, 1.36, 0.0)
+    let jaw = c + vec3(-0.221, 0.788, 0.37)
+    timber(mut v, mut ids, mut m, jaw, x * 0.312, y * 0.194, 0.07, 0.91)
+    eased(mut v, mut ids, mut m, jaw + z * 0.061, vec3(0.086, 0.093, 0.084), 0.014, 7.0, 0.98, 0.0)
+    let handle = jaw + z * 0.078 - y * 0.043
+    timber(mut v, mut ids, mut m, handle, y * 0.266, x * 0.024, 0.024, 1.26)
+    for i in 0usize..2usize {
+        let cap = handle + y * ((i.to_f32() - 0.5) * 0.26)
+        eased(mut v, mut ids, mut m, cap, vec3(0.038, 0.032, 0.038), 0.012, 7.0, 2.93, 0.0)
+    }
+}
+
+// The least expensive version of each piece needs at most 144 vertices
+// and 396 indices. Spend the remaining capacity on the closest pieces first.
+fn crafted(mut v: [f32], mut ids: [u32], mut m: Mesh, g: Game, h: [f32], total: usize) {
+    let mut remaining = total
+    for band in 0usize..3usize {
+        for i in 0usize..g.count.to_usize() {
+            let b = g.blocks[i]
+            if b.kind < 7 {
+                continue
+            }
+            let d = block_pos(b) + vec3(0.5) - g.eye
+            let dist = dot(d, d)
+            let tier = if dist < 144.0 {
+                0usize
+            } else if dist < 1024.0 {
+                1usize
+            } else {
+                2usize
+            }
+            if tier != band {
+                continue
+            }
+            remaining -= 1usize
+            let space = (m.vertex + 4096usize + remaining * 144usize) * 10usize < v.len() && m.index + 16000usize + remaining * 396usize < ids.len()
+            let fine = space && (band < 2usize || g.count <= 160)
+            let p = furnishing(g, h, b)
+            let c = p + vec3(0.5, 0.0, 0.5)
+            let seed = (b.x + 192).to_u32() + (b.z + 192).to_u32() * 385u32
+            let tint = 0.87 + hash(seed + 137u32) * 0.23
+            match b.kind {
+                7 => {
+                    if fine {
+                        lamp(mut v, mut ids, mut m, p)
+                    } else {
+                        simple_lamp(mut v, mut ids, mut m, p)
+                    }
+                },
+                8 => campfire(mut v, mut ids, mut m, c, seed, fine),
+                9 => rails(mut v, mut ids, mut m, c, fence(g, b), tint, fine, false),
+                10 => crate_box(mut v, mut ids, mut m, c, tint, fine),
+                11 => planter(mut v, mut ids, mut m, c, tint, seed, fine),
+                12 => workbench(mut v, mut ids, mut m, c, tint, fine, false),
+                _ => {},
+            }
+        }
+    }
+}
+
+fn outline(mut v: [f32], mut ids: [u32], mut m: Mesh, c: vec3, radius: f32, height: f32) {
+    let up = vec3(0.0, height, 0.0)
+    let mut n = vec3(1.0, 0.0, 0.0)
+    for i in 0usize..12usize {
+        let next = vec3(0.8660254 * n.x - 0.5 * n.z, 0.0, 0.5 * n.x + 0.8660254 * n.z)
+        quad(mut v, mut ids, mut m, c + n * radius, (next - n) * radius, up, n, 9.0, 1.0)
+        n = next
+    }
+}
+
+fn preview(mut v: [f32], mut ids: [u32], mut m: Mesh, g: Game, h: [f32]) {
+    let b = g.ghost
+    if b.kind == 0 {
+        return
+    }
+    let p = if b.kind >= 7 {
+        furnishing(g, h, b)
+    } else {
+        block_pos(b)
+    }
+    let c = p + vec3(0.5, 0.002, 0.5)
+    match b.kind {
+        2 => outline(mut v, mut ids, mut m, c, 0.435, 1.0),
+        7 => outline(mut v, mut ids, mut m, c, 0.172, 0.554),
+        8 => outline(mut v, mut ids, mut m, c, 0.486, 0.222),
+        9 => rails(mut v, mut ids, mut m, c, fence(g, b), 1.0, false, true),
+        10 => box(mut v, mut ids, mut m, c - vec3(0.48, 0.0, 0.48), vec3(0.96, 1.0, 0.96), 9.0, 1.0),
+        11 => box(mut v, mut ids, mut m, c - vec3(0.484, 0.0, 0.263), vec3(0.968, 0.446, 0.526), 9.0, 1.0),
+        12 => workbench(mut v, mut ids, mut m, c, 1.0, false, true),
+        _ => box(mut v, mut ids, mut m, p - vec3(0.002), vec3(1.004), 9.0, 1.0),
+    }
+}
+
+fn buildings(mut v: [f32], mut ids: [u32], mut m: Mesh, g: Game, h: [f32]) {
+    let mut rails = [false; 8]
+    let mut bearers = [false; 8]
+    let mut decking = [0; 13]
+    let mut fittings = 0usize
+    for i in 0usize..g.count.to_usize() {
+        let b = g.blocks[i]
+        let p = block_pos(b)
+        let seed = (b.x + 192).to_u32() + (b.z + 192).to_u32() * 385u32
+        let tint = 0.79 + hash(seed + 137u32) * 0.29
+        if b.kind >= 7 {
+            fittings += 1usize
+        } else if b.kind == 2 {
+            let post = (b.x == -8 || b.x == -5) && b.z <= -8 && b.z >= -20 && b.z % 4 == 0
+            let radius = if post {
+                0.193
+            } else {
+                0.434
+            }
+            piling(mut v, mut ids, mut m, p, radius, tint, seed)
+            if post {
+                let slot = ((-8 - b.z) / 4 + (b.x + 8) / 3 * 4).to_usize()
+                if b.y == 1 {
+                    rails[slot] = true
+                }
+                if b.y == 0 {
+                    bearers[slot] = true
+                }
+            }
+        } else if b.kind == 3 && b.y == 0 && (b.x == -7 || b.x == -6) && b.z <= -8 && b.z >= -20 {
+            let row = (-8 - b.z).to_usize()
+            decking[row] |= b.x + 8
+        } else {
+            let bevel = if b.kind == 3 {
+                0.009
+            } else {
+                0.023
+            }
+            eased(mut v, mut ids, mut m, p + vec3(0.5), vec3(0.998), bevel, b.kind.to_f32(), tint, 0.0)
+        }
+    }
+    for row in 0usize..13usize {
+        if decking[row] != 0 {
+            deck(mut v, mut ids, mut m, row, decking[row])
+        }
+    }
+    if decking[11] & decking[12] & 1 != 0 {
+        painter(mut v, mut ids, mut m)
+    }
+    // Pier details follow the original cells, so removing a pile or deck
+    // section takes its fittings with it and a replacement restores them.
+    for j in 0usize..8usize {
+        let side = if j < 4usize {
+            1.0
+        } else {
+            -1.0
+        }
+        let row = j % 4usize * 4usize
+        let c = vec3(-6.0 - side * 1.5, 1.0, -7.5 - row.to_f32())
+        if bearers[j] && decking[row] & 1 + (j / 4usize).to_i32() != 0 {
+            eased(mut v, mut ids, mut m, c + vec3(side * 0.25, -0.422, 0.0), vec3(0.51, 0.225, 0.22), 0.009, 3.0, 0.66, 4.3)
+        }
+        if !rails[j] {
+            continue
+        }
+        lashing(mut v, mut ids, mut m, c, side)
+        if j % 4usize != 3usize && rails[j + 1usize] {
+            mooring(mut v, mut ids, mut m, c, side, 0.157 + hash(j.to_u32() + 261u32) * 0.085)
+        }
+    }
+    crafted(mut v, mut ids, mut m, g, h, fittings)
+}
+
+// One botanical sheet, a little inside its edges.
+fn plant_uv(id: i32, u: f32, t: f32) -> vec2 {
+    vec2((id % 4).to_f32() + 0.002 + u * 0.996, (id / 4).to_f32() + 0.009 + t * 0.982) * vec2(0.25, 0.5)
+}
+
+fn card(mut v: [f32], mut ids: [u32], mut m: Mesh, id: i32, p: vec3, size: vec2, tint: f32, flip: f32) {
+    let top = p + vec3(0.0, size.y, 0.0)
+    // The plant normal carries horizontal offset, wind and growing region.
+    let region = biome(p.xz + m.offset).to_f32()
+    let k = if id == 7 {
+        13.0
+    } else {
+        10.0 + id.to_f32()
+    }
+    let left = 0.5 * size.x * flip
+    let start = m.vertex
+    let flex = if id < 2 {
+        1.34
+    } else {
+        size.y * 1.7
+    }
+    let foot = if id < 2 {
+        0.64
+    } else {
+        0.44
+    }
+    vertex(mut v, mut m, top, vec3(-left, flex, region), vec4(k, tint * 1.22, plant_uv(id, 0.0, 0.0)))
+    vertex(mut v, mut m, top, vec3(left, flex, region), vec4(k, tint * 1.22, plant_uv(id, 1.0, 0.0)))
+    vertex(mut v, mut m, p, vec3(-left, 0.0, region), vec4(k, tint * foot, plant_uv(id, 0.0, 1.0)))
+    vertex(mut v, mut m, p, vec3(left, 0.0, region), vec4(k, tint * foot, plant_uv(id, 1.0, 1.0)))
+    cell(mut ids, mut m, start, 2usize)
+}
+
+fn fir(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], p: vec3, height: f32, seed: u32, distance: f32, edge: f32) {
+    let tree = crown(height, seed)
+    let region = biome(p.xz + m.offset)
+    let sag = if region == 2 {
+        0.194
+    } else if region == 5 {
+        0.092
+    } else {
+        0.0
+    }
+    let radius = max(0.12, height * 0.018)
+    if distance < edge {
+        trunk(mut v, mut ids, mut m, p, height, tree.lean, radius, seed, distance)
+    }
+    if distance < 18.0 {
+        roots(mut v, mut ids, mut m, h, p, radius, height * tree.base, seed)
+    }
+    // Each year's shoots cluster at one level on the stem. Width and
+    // pitch vary across whorls, and older branches droop under their weight.
+    let count = (14.0 + height * 0.58 + hash(seed + 53u32) * 3.0).trunc_i32().to_usize()
+    let mut bearing = hash(seed + 7u32) * 6.28318
+    let up = vec3(0.0, 1.0, 0.0)
+    for i in 0usize..count {
+        let key = seed + i.to_u32() * 113u32
+        let age = (i.to_f32() + hash(key + 33u32) * 0.43) / count.to_f32()
+        let level = tree.base + age * (0.994 - tree.base)
+        let spread = mix(1.0 - age, sqrt(1.0 - age), tree.fullness)
+        let span = tree.width * min(spread, (1.0 - age) * 2.08) * (0.81 + 0.33 * hash(key + 14u32))
+        let arms = 4usize + (hash(key + 6u32) * 3.0).trunc_i32().to_usize()
+        let pitch = -0.34 + age * age * 0.62 + hash(key + 3u32) * 0.25 - sag * (1.0 - age)
+        bearing += 1.35 + hash(key + 4u32) * 2.3
+        let visible = if distance < edge {
+            arms
+        } else {
+            1usize
+        }
+        for j in 0usize..visible {
+            let k = key + j.to_u32() * 17u32
+            // The longest limb on each whorl breaks up the distant crown.
+            // Stagger withdrawals so an entire tier never vanishes at once.
+            let limit = if j == 0usize {
+                74.0 + hash(key + 34u32) * 24.0
+            } else {
+                edge - hash(k + 40u32) * 6.0
+            }
+            if distance >= limit {
+                continue
+            }
+            let growth = 0.57 + 0.43 * ramp(limit, limit - 8.0, distance)
+            let angle = bearing + (j.to_f32() + 0.38 * hash(k + 24u32)) * 6.28318 / arms.to_f32()
+            let out = vec3(angle.cos(), 0.0, angle.sin())
+            let crosswise = vec3(-out.z, 0.0, out.x)
+            let length = growth * span * if j == 0usize {
+                1.03 + 0.37 * hash(k + 1u32)
+            } else {
+                0.68 + 0.46 * hash(k + 1u32)
+            }
+            let t = level + (hash(k + 10u32) - 0.5) * 0.024
+            let root = p + tree.lean * (t * t) + up * (t * height)
+            let reach = (out + up * (pitch + hash(k + 5u32) * 0.31)) * length
+            let elbow = reach * 0.46 + (crosswise * (hash(k + 9u32) - 0.5) - up * 0.55) * (0.15 * length)
+            let tilt = hash(k + 8u32) - 0.5
+            let color = tree.tint * (0.64 + 0.3 * age + 0.42 * hash(k + 11u32))
+            let fan = (up * 0.45 + crosswise * (tilt * 1.03)) * length
+            if distance < 14.0 && length > 0.78 {
+                spar(mut v, mut ids, mut m, root, root + elbow, radius * (0.23 - 0.16 * age), 0.012)
+            }
+            let bend = ramp(32.0, 22.0, distance)
+            let flex = reach.len() * 0.72
+            spray(mut v, mut ids, mut m, root, reach, elbow, fan, color, bend, vec2(0.0, flex))
+            if distance > 24.0 || length < 0.51 {
+                continue
+            }
+            // The side sprays emerge from the same elbow as the bark.
+            // Their planes follow the flanks of the bough, not the camera.
+            for b in 0usize..2usize {
+                let chance = hash(k + b.to_u32() + 12u32)
+                if distance > 12.0 + chance * 12.0 {
+                    continue
+                }
+                let sign = if b == 0usize {
+                    -1.0
+                } else {
+                    1.0
+                }
+                let tip = (reach - elbow) * (0.49 + 0.33 * chance) + crosswise * (length * sign * (0.14 + 0.18 * chance))
+                let fold = (up * 0.19 + crosswise * sign * 0.20) * length
+                spray(mut v, mut ids, mut m, root + elbow, tip, tip * 0.46, fold, color * (0.93 + chance * 0.21), 0.0, vec2(flex * 0.5, flex))
+            }
+        }
+    }
+}
+
+// The mesh and its distant silhouette share their crown proportions.
+@copy
+struct Crown {
+    id: i32,
+    base: f32,
+    width: f32,
+    fullness: f32,
+    lean: vec3,
+    tint: f32,
+}
+
+fn crown(h: f32, seed: u32) -> Crown {
+    let fir = hash(seed) > 0.43
+    let bare = if fir {
+        0.20
+    } else {
+        0.124
+    }
+    let radius = if fir {
+        0.172
+    } else {
+        0.158
+    }
+    let lean = vec3(hash(seed + 7u32) - 0.5, 0.0, hash(seed + 8u32) - 0.5)
+    Crown {
+        id: if fir {
+            0
+        } else {
+            1
+        },
+        base: bare + hash(seed + 1u32) * 0.149,
+        width: h * (radius + hash(seed + 2u32) * 0.089),
+        fullness: if fir {
+            0.34
+        } else {
+            0.74
+        },
+        lean: lean * h * 0.13,
+        tint: 0.67 + hash(seed + 3u32) * 0.68,
+    }
+}
+
+fn trunk(mut v: [f32], mut ids: [u32], mut m: Mesh, p: vec3, height: f32, lean: vec3, radius: f32, seed: u32, distance: f32) {
+    let slices = if distance < 18.0 {
+        14usize
+    } else {
+        7usize
+    }
+    let levels = [-0.46 / height, 0.016, 0.086, 0.32, 0.62, 0.83, 1.0]
+    let radii = [1.51, 1.24, 0.99, 0.80, 0.52, 0.28, 0.013]
+    for j in 0usize..slices + 1usize {
+        let u = j.to_f32() / slices.to_f32()
+        let angle = u * 6.283185
+        let normal = vec3(angle.cos(), 0.0, angle.sin())
+        let rib = hash(seed + (j % slices).to_u32() + 1501u32)
+        for i in 0usize..7usize {
+            let t = levels[i]
+            let center = p + vec3(0.0, height * t, 0.0) + lean * (t * t)
+            let flare = if i < 2usize {
+                0.47
+            } else {
+                0.091
+            }
+            let edge = center + normal * (radius * radii[i] * (1.0 + flare * (rib - 0.5)))
+            let tint = (0.69 + rib * 0.21) * (0.52 + 0.48 * ramp(-0.04, 0.09, t))
+            vertex(mut v, mut m, edge, normal, vec4(2.0, tint, u, t * height))
+            if i > 0usize && j > 0usize {
+                let first = m.vertex - 9usize
+                cell(mut ids, mut m, first, 7usize)
+            }
+        }
+    }
+}
+
+/// Highest twig of a conifer, relative to its foot.
+pub fn tip(height: f32, seed: u32) -> vec3 {
+    crown(height, seed).lean + vec3(0.0, height * 0.995, 0.0)
+}
+
+// Tapered wood connects the stem to the woody axis of a needle spray.
+fn spar(mut v: [f32], mut ids: [u32], mut m: Mesh, a: vec3, b: vec3, wide: f32, narrow: f32) {
+    let axis = (b - a).normalize()
+    let side = vec3(-axis.z, 0.0, axis.x).normalize()
+    let rise = cross(side, axis)
+    let base = m.vertex
+    let mut r = vec2(1.0, 0.0)
+    for j in 0usize..5usize {
+        let n = side * r.x + rise * r.y
+        let u = j.to_f32() * 0.25
+        vertex(mut v, mut m, a + n * wide, n, vec4(2.0, 0.49, u, 0.0))
+        vertex(mut v, mut m, b + n * narrow, n, vec4(2.0, 0.74, u, 1.0))
+        if j > 0usize {
+            cell(mut ids, mut m, base + (j - 1usize) * 2usize, 2usize)
+        }
+        r = vec2(-r.y, r.x)
+    }
+}
+
+fn roots(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], p: vec3, radius: f32, clearance: f32, seed: u32) {
+    let up = vec3(0.0, 1.0, 0.0)
+    for j in 0usize..7usize {
+        let k = seed + 1893u32 + j.to_u32() * 17u32
+        let angle = j.to_f32() * 2.39996 + hash(k) * 0.56
+        let out = vec3(angle.cos(), 0.0, angle.sin())
+        let along = out * radius
+        let a = p + along * 0.64 + up * (radius * (1.41 + hash(k + 1u32)))
+        let b = p + along * (1.51 + hash(k + 2u32))
+        let knee = vec3(b.x, ground(h, b.x, b.z) + 0.03, b.z)
+        let end = b + along * 2.05 + vec3(-out.z, 0.0, out.x) * (radius * (hash(k + 3u32) - 0.5))
+        let toe = vec3(end.x, ground(h, end.x, end.z) - 0.11, end.z)
+        spar(mut v, mut ids, mut m, a, knee, radius * 0.51, radius * 0.37)
+        spar(mut v, mut ids, mut m, knee, toe, radius * 0.37, 0.008)
+        let knot = p + up * (clearance * (0.24 + 0.70 * hash(k + 4u32)))
+        let stub = knot + along * (1.2 + hash(k + 6u32) * 1.33) + up * ((hash(k + 5u32) - 0.63) * 0.34)
+        spar(mut v, mut ids, mut m, knot, stub, radius * 0.25, 0.014)
+    }
+}
+
+fn spray(mut v: [f32], mut ids: [u32], mut m: Mesh, root: vec3, reach: vec3, elbow: vec3, fan: vec3, color: f32, curve: f32, flex: vec2) {
+    let start = m.vertex
+    let region = biome(root.xz + m.offset).to_f32()
+    let steps = if curve > 0.0 {
+        2usize
+    } else {
+        1usize
+    }
+    for i in 0usize..steps + 1usize {
+        let u = i.to_f32() / steps.to_f32()
+        let center = if u == 0.5 {
+            elbow * curve + reach * (0.5 - 0.5 * curve)
+        } else {
+            reach * u
+        }
+        // Compensate for the bend painted into the bough. The central
+        // stem meets the wood even if the branch has a strong roll.
+        let offset = u * (-0.1 + 0.49 * curve * (1.0 - u))
+        let wind = vec3(0.0, mix(flex.x, flex.y, u), region)
+        let tint = color * (0.55 + 0.82 * u)
+        let a = root + center + fan * offset
+        vertex(mut v, mut m, a + fan * 0.5, wind, vec4(12.0, tint, plant_uv(2, u, 0.0)))
+        vertex(mut v, mut m, a - fan * 0.5, wind, vec4(12.0, tint, plant_uv(2, u, 1.0)))
+        if i > 0usize {
+            cell(mut ids, mut m, start + (i - 1usize) * 2usize, 2usize)
+        }
+    }
+}
+
+fn silhouette(mut v: [f32], mut ids: [u32], mut m: Mesh, p: vec3, height: f32, seed: u32, bands: usize, fill: f32) {
+    let tree = crown(height, seed)
+    let region = biome(p.xz + m.offset).to_f32()
+    let flip = if hash(seed + 4u32) > 0.5 {
+        1.0
+    } else {
+        -1.0
+    }
+    let stride = if bands > 1usize {
+        3usize
+    } else {
+        2usize
+    }
+    let base = if tree.id == 0 {
+        0.145
+    } else {
+        0.042
+    }
+    let bare = max(0.02, tree.base - 0.085)
+    for j in 0usize..bands + 1usize {
+        let t = j.to_f32() / bands.to_f32()
+        let level = if j == 0usize {
+            0.0
+        } else {
+            bare + (t - base) * (1.0 - bare) / (1.0 - base)
+        }
+        let center = p + vec3(0.0, (height + 0.28) * level - 0.28, 0.0) + tree.lean * (level * level)
+        let key = seed + 118u32 + j.to_u32()
+        let taper = 1.0 - 0.28 * level + 0.2 * hash(seed + 220u32)
+        let width = tree.width * fill * (0.79 + 0.46 * hash(key)) * taper
+        let tint = tree.tint * (0.48 + 0.66 * level + 0.28 * hash(key + 14u32))
+        // Pin the painted leader to the real one. Vary the two sides
+        // independently without pulling the trunk away from its branches.
+        let stem = 0.5 + if tree.id == 0 {
+            0.030
+        } else {
+            -0.018
+        } * t
+        for i in 0usize..stride {
+            let u = if i == 0usize {
+                0.0
+            } else if i == stride - 1usize {
+                1.0
+            } else {
+                stem
+            }
+            let asymmetry = if stride == 2usize {
+                1.0
+            } else {
+                0.78 + 0.46 * hash(key + i.to_u32() * 19u32 + 35u32)
+            }
+            let flex = vec3(flip * (u - stem) * 2.0 * width * asymmetry, level * 1.32, region)
+            vertex(mut v, mut m, center, flex, vec4(10.0 + tree.id.to_f32(), tint, plant_uv(tree.id, u, 1.0 - t)))
+            if i > 0usize && j > 0usize {
+                let first = m.vertex - stride - 2usize
+                cell(mut ids, mut m, first, stride)
+            }
+        }
+    }
+}
+
+fn tree_card(mut v: [f32], mut ids: [u32], mut m: Mesh, p: vec3, height: f32, seed: u32) {
+    silhouette(mut v, mut ids, mut m, p, height, seed, 1usize, 1.16)
+}
+
+fn wilderness(mut v: [f32], mut ids: [u32], mut m: Mesh, region: Region) {
+    for i in 0usize..25600usize {
+        let seed = i.to_u32() * 19u32
+        let p = (vec2((i % 160usize).to_f32(), (i / 160usize).to_f32()) + vec2(hash(seed + 5u32), hash(seed + 6u32)) - vec2(80.0)) * 6.0
+        if max(abs(p.x), abs(p.y)) < 192.0 || p.len() > 485.0 {
+            continue
+        }
+        let y = elevation(region, p)
+        let stand = field((p + m.offset) * 0.021 + vec2(24.0))
+        let altitude = 45.0 + stand * 44.0 + hash(seed + 9u32) * 19.0
+        if biome(p + m.offset) == 3 && hash(seed + 2u32) < 0.89 {
+            continue
+        }
+        if y > altitude || y < 0.4 || hash(seed + 8u32) > 0.48 + stand * 1.07 {
+            continue
+        }
+        let scale = (0.73 + stand * 0.62) * (1.0 - 0.36 * ramp(36.0, altitude, y))
+        let size = (9.4 + hash(seed + 7u32) * 11.0) * scale
+        tree_card(mut v, mut ids, mut m, vec3(p.x, y - 2.45, p.y), size, seed)
+    }
+}
+
+// Heights live at 385 by 385 corners. A mineral deposit belongs to one of
+// the 384 by 384 cells between them, even when it overhangs the next cell.
+fn deposit_id(x: i32, z: i32) -> i32 {
+    if x < -192 || x >= 192 || z < -192 || z >= 192 {
+        return -1
+    }
+    x + 192 + (z + 192) * 384
+}
+
+pub fn pavement(g: Game, h: [f32], mut paved: [u32]) {
+    for j in 0usize..g.count.to_usize() {
+        let b = g.blocks[j]
+        let id = deposit_id(b.x, b.z)
+        if id < 0 {
+            continue
+        }
+        let dy = b.y.to_f32() - ground(h, b.x.to_f32() + 0.5, b.z.to_f32() + 0.5)
+        if dy >= -1.1 && dy < 1.2 {
+            let k = id.to_usize()
+            paved[k / 32usize] |= 1u32 << (k % 32usize).to_u32()
+        }
+    }
+}
+
+pub struct Deposit {
+    id: i32,
+    seed: u32,
+    pub center: vec3,
+    bank: f32,
+    pub size: f32,
+    exposed: bool,
+    pub depleted: bool,
+}
+
+// A sharp cliff may pass well above the flat triangle between its samples.
+// Compare edits with the original triangle so untouched rocks stay visible.
+fn excavated(g: Game, grid: vec2, q: vec2, y: f32) -> bool {
+    let offset = q - grid
+    let region = current(g)
+    let x = elevation(region, grid + vec2(1.0, 0.0))
+    let z = elevation(region, grid + vec2(0.0, 1.0))
+    let a = offset.x
+    let b = offset.y
+    let original = if a + b <= 1.0 {
+        elevation(region, grid) * (1.0 - a - b) + x * a + z * b
+    } else {
+        elevation(region, grid + vec2(1.0)) * (a + b - 1.0) + x * (1.0 - b) + z * (1.0 - a)
+    }
+    y < original - 0.25
+}
+
+// The draw lists and picking cache share every rule for exposing a rock.
+// Its original footprint also seeds loose gravel, which survives mining.
+pub fn deposit(g: Game, h: [f32], paved: [u32], grid: vec2, buried: bool) -> Deposit {
+    let id = deposit_id(grid.x.trunc_i32(), grid.y.trunc_i32())
+    if id < 0 {
+        return Deposit {
+            id,
+            seed: 0u32,
+            center: vec3(0.0),
+            bank: 0.0,
+            size: 0.0,
+            exposed: false,
+            depleted: false,
+        }
+    }
+    let k = id.to_usize()
+    let clear = paved[k / 32usize] & 1u32 << (k % 32usize).to_u32() == 0u32
+    let seed = site(grid)
+    let q = grid + vec2(hash(seed), hash(seed + 1u32))
+    let y = ground(h, q.x, q.y)
+    if g.realm == 1 {
+        let center = vec3(q.x, y, q.y)
+        let bank = ramp(1.38, 0.14, abs(y))
+        let exposed = clear && y > -0.36 && y < 6.36
+        let size = if exposed {
+            lode(grid, seed)
+        } else {
+            0.0
+        }
+        let depleted = size > 0.0 && mined(g, id)
+        return Deposit { id, seed, center, bank, size, exposed, depleted }
+    }
+    if buried {
+        let gap = natural(h, k + k / 384usize)
+        let base = if gap.y > gap.x + 2.8 {
+            opening(g.cuts, h, vec3(q.x, gap.x + 1.01, q.y)).x
+        } else {
+            400.0
+        }
+        let exposed = clear && base < y - 1.6 && abs(base - gap.x) < 0.97 && density(g.cuts, h, vec3(q.x, base + 0.88, q.y)) > 0.0
+        let vein = if exposed {
+            lode(grid, seed)
+        } else {
+            0.0
+        }
+        let size = if exposed && (grid == vec2(-142.0, -142.0) || grid == vec2(-149.0, -143.0) || grid == vec2(-137.0, -140.0) || grid == vec2(-145.0, -151.0) || grid == vec2(-130.0, -150.0)) {
+            2.12 + hash(seed)
+        } else {
+            vein
+        }
+        return Deposit {
+            id: id + 147456,
+            seed,
+            center: vec3(q.x, base, q.y),
+            bank: 0.0,
+            size,
+            exposed,
+            depleted: mined(g, id + 147456),
+        }
+    }
+    let approach = q - vec2(-152.0, -119.0)
+    let track = g.realm == 0 && g.region_x == 0 && g.region_z == 0 && abs(dot(approach, vec2(12.0, 5.0).normalize())) < 1.98 && abs(dot(approach, vec2(5.0, -12.0).normalize())) < 13.0
+    let intact = !track && density(g.cuts, h, vec3(q.x, y - 0.14, q.y)) < 0.0
+    let exposed = intact && clear && y >= -1.56 && (g.revision == 0 || !excavated(g, grid, q, y))
+    let bank = 1.0 - ramp(0.06, 1.54, abs(y - 0.1))
+    let size = if exposed {
+        outcrop(grid + g.offset, bank, seed)
+    } else {
+        0.0
+    }
+    let depleted = size >= 0.25 && mined(g, id)
+    Deposit { id, seed, center: vec3(q.x, y, q.y), bank, size, exposed, depleted }
+}
+
+pub fn nearby_rocks(mut g: Game, h: [f32]) {
+    let eye = vec2(g.eye.x, g.eye.z)
+    let origin = vec2(eye.x.floor(), eye.y.floor())
+    let mut paved = [0u32; 4608]
+    pavement(g, h, mut paved)
+    g.rock_count = 0usize
+    // Builder reach plus room for an overhanging face and player movement.
+    // Visit the inner disk first on banks dense enough to fill the cache.
+    for i in 0usize..1682usize {
+        let cell = i % 841usize
+        let delta = vec2((cell % 29usize).to_f32(), (cell / 29usize).to_f32()) - vec2(14.0)
+        if (delta.len_sq() <= 100.0) != (i < 841usize) {
+            continue
+        }
+        let grid = origin + delta
+        let rock = deposit(g, h, paved, grid, g.depth > 1.0)
+        if rock.size < 0.25 || rock.depleted {
+            continue
+        }
+        let offset = vec2(rock.center.x, rock.center.z) - eye
+        if dot(offset, offset) > 196.0 {
+            continue
+        }
+        let shape = if (g.realm == 1 || g.depth > 1.0) && rock.size >= 1.51 {
+            prism_shape(rock.center, rock.size, rock.seed)
+        } else {
+            stone_shape(h, rock.center, rock.size, rock.seed)
+        }
+        let j = g.rock_count
+        g.rocks[j] = Boulder {
+            id: rock.id,
+            center: rock.center,
+            size: rock.size,
+            points: shape.points,
+        }
+        g.rock_count += 1usize
+        if g.rock_count == g.rocks.len() {
+            break
+        }
+    }
+}
+
+fn shoals(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], g: Game) {
+    let origin = vec2(g.eye.x.floor(), g.eye.z.floor())
+    let mut paved = [0u32; 4608]
+    pavement(g, h, mut paved)
+    for i in 0usize..147456usize {
+        let row = i / 384usize
+        let y0 = h[i + row]
+        if y0 < -1.6 || y0 > 2.2 {
+            continue
+        }
+        let grid = vec2((i % 384usize).to_f32(), row.to_f32()) - vec2(192.0)
+        let delta = grid - origin
+        let distance = dot(delta, delta)
+        if distance <= 2401.0 || distance > 32041.0 {
+            continue
+        }
+        let rock = deposit(g, h, paved, grid, false)
+        if !rock.exposed || rock.depleted {
+            continue
+        }
+        if rock.size >= 0.25 {
+            stone(mut v, mut ids, mut m, h, rock.center, rock.size, rock.seed, grid)
+        } else if rock.center.y > 0.26 && hash(rock.seed + 2u32) > 0.76 && field(grid * 0.19) > 0.32 {
+            let s = 0.58 + hash(rock.seed + 43u32) * 0.79
+            card(mut v, mut ids, mut m, 3, rock.center - vec3(0.0, 0.14, 0.0), vec2(s * 1.57, s), 0.89, 1.0)
+        }
+    }
+}
+
+// Aspen colonies follow pockets of moisture. Use the simulation's stem
+// locations for both species so their cut state survives an older save.
+pub fn deciduous(p: vec3, seed: u32, offset: vec2) -> bool {
+    let region = biome(p.xz + offset)
+    let sample = hash(seed + 1028u32)
+    if region == 1 {
+        return sample < 0.84
+    }
+    if region == 4 {
+        return sample < 0.71
+    }
+    if region == 5 {
+        return sample < 0.22
+    }
+    if region == 2 || region == 3 {
+        return false
+    }
+    if p.len() < 17.0 || p.y > 23.0 {
+        return false
+    }
+    let wet = field(p.xz * 0.043 + vec2(49.1, 18.24))
+    let shore = 1.0 - ramp(1.8, 9.0, p.y)
+    let island = min((p.xz - vec2(-40.0, -58.0)).len(), (p.xz - vec2(30.0, -48.0)).len())
+    return island < 5.8 || wet + 0.09 * shore > 0.782 && sample > 0.16
+}
+
+fn aspen(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], p: vec3, height: f32, seed: u32, distance: f32) {
+    let region = biome(p.xz + m.offset)
+    let orchard = region == 4 || region == 5
+    let lean = bearing(seed + 271u32) * (height * 0.052)
+    let radius = max(0.098, height * 0.0154)
+    let axis = vec3(0.0, height, 0.0)
+    let first = m.vertex
+    if distance < 82.0 {
+        trunk(mut v, mut ids, mut m, p, height, lean, radius, seed, distance)
+        if distance < 16.0 {
+            roots(mut v, mut ids, mut m, h, p, radius, height * 0.23, seed)
+        }
+    } else {
+        spar(mut v, mut ids, mut m, p, p + axis + lean, radius, radius * 0.09)
+    }
+    for j in first..m.vertex {
+        v[j * 10usize + 7usize] += 2.0
+    }
+    let hue = hash(seed + 7u32)
+    let width = (0.12 + hash(seed + 690u32) * 0.074) * if orchard {
+        1.38
+    } else {
+        1.0
+    }
+    let shoots = if distance > 122.0 {
+        9usize
+    } else {
+        19usize
+    }
+    for i in 0usize..shoots {
+        let k = seed + i.to_u32() * 71u32
+        let t = (i.to_f32() + 0.43 * hash(k)) / shoots.to_f32()
+        let level = if orchard {
+            0.31 + 0.44 * t
+        } else {
+            0.17 + 0.62 * t
+        }
+        let angle = t * 52.09 + hash(k + 1u32) * 1.71
+        let form = if orchard {
+            0.63 + 1.1 * t - 1.44 * t * t
+        } else {
+            1.0 - t * t * 0.85
+        }
+        let r = width * (0.77 + hash(k + 3u32) * 0.48) * form
+        let start = p + axis * level + lean * (level * level)
+        let direction = vec3(angle.cos() * r, 0.052 + hash(k + 7u32) * 0.057, angle.sin() * r)
+        let elbow = start + direction * height
+        if distance < 82.0 {
+            spar(mut v, mut ids, mut m, start, elbow, radius * 0.31, 0.016)
+        }
+        let size = (0.207 + hash(k + 2u32) * 0.115) * (1.0 - t * 0.28) * height
+        let shade = (0.79 + 0.58 * hue) * (0.72 + 0.44 * t)
+        let flip = if hash(k + 5u32) < 0.5 {
+            1.0
+        } else {
+            -1.0
+        }
+        card(mut v, mut ids, mut m, 7, elbow, vec2(size * 1.36, size), shade, flip)
+        if distance < 46.0 {
+            let root = start + direction * (height * 0.54)
+            card(mut v, mut ids, mut m, 7, root, vec2(size, size * 0.73), shade * 0.91, -flip)
+        }
+    }
+}
+
+fn forest(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], trees: [Tree], g: Game, route: [f32]) {
+    let eye = g.eye
+    if route.len() == 0usize {
+        shoals(mut v, mut ids, mut m, h, g)
+    }
+    for i in 0usize..trees.len() {
+        let t = trees[i]
+        if t.cut {
+            continue
+        }
+        let p = vec3(t.x, ground(h, t.x, t.z), t.z)
+        let seed = i.to_u32() * 2311u32
+        let nearest = p + vec3(0.0, clamp(eye.y - p.y, 0.0, t.height), 0.0)
+        // The entire course stays resident, so detail depends on the closest
+        // approach of the racing line instead of the current camera.
+        let distance = if route.len() > 0usize {
+            7.0 + 1.94 * ground(route, t.x, t.z)
+        } else {
+            (nearest - eye).len()
+        }
+        if deciduous(p, seed, m.offset) {
+            aspen(mut v, mut ids, mut m, h, p, t.height, seed, distance)
+            continue
+        }
+        let edge = 31.0 + t.height * 0.71 + hash(seed + 60u32) * 6.0
+        if distance < 98.0 {
+            fir(mut v, mut ids, mut m, h, p, t.height, seed, distance, edge)
+        }
+        if distance > edge - 14.0 {
+            let fill = ramp(edge - 14.0, edge - 2.0, distance)
+            silhouette(mut v, mut ids, mut m, p, t.height, seed, 5usize, fill)
+        }
+    }
+}
+
+fn site(p: vec2) -> u32 {
+    let x = (p.x + 204.0).trunc_i32().to_u32()
+    let z = (p.y + 204.0).trunc_i32().to_u32()
+    (x + z * 409u32) * 167u32
+}
+
+fn outcrop(p: vec2, bank: f32, seed: u32) -> f32 {
+    // Three granite shelves frame the little beach at the end of the slope.
+    if p == vec2(-3.0, -9.0) {
+        return 1.02
+    }
+    if p == vec2(4.0, -11.0) {
+        return 1.44
+    }
+    if p == vec2(3.0, -6.0) {
+        return 0.94
+    }
+    let region = biome(p)
+    if (p - region_center(region)).len_sq() <= 4.0 {
+        return 0.0
+    }
+    let scree = if region == 2 || region == 3 {
+        1.0
+    } else {
+        0.0
+    }
+    let vein = ramp(0.28, 0.67, field(p * 0.129 + vec2(41.3, 67.1)))
+    if hash(seed + 2u32) > 0.021 + bank * (0.029 + 0.27 * vein) + scree * (0.026 + vein * 0.058) {
+        return 0.0
+    }
+    let s = hash(seed + 7u32)
+    0.09 + s * s * (0.49 + 0.97 * max(bank, scree * 0.91))
+}
+
+fn bearing(seed: u32) -> vec3 {
+    let x = hash(seed) * 2.0 - 1.0
+    let z = hash(seed + 1u32) * 2.0 - 1.0
+    if x * x + z * z < 0.00001 {
+        return vec3(0.0, 0.0, 1.0)
+    }
+    vec3(x, 0.0, z).normalize()
+}
+
+pub fn face(mut ids: [u32], mut m: Mesh, a: usize, b: usize, c: usize) {
+    ids[m.index] = a.to_u32()
+    ids[m.index + 1usize] = b.to_u32()
+    ids[m.index + 2usize] = c.to_u32()
+    m.index += 3usize
+}
+
+struct StoneShape {
+    points: [vec3; 33],
+    normals: [vec3; 33],
+    shades: [f32; 33],
+    sides: usize,
+    bands: usize,
+}
+
+// The fracture planes keep a common bearing through each outcrop. A second
+// cut through the shoulder gives the stone a sloping, broken crown.
+fn stone_shape(h: [f32], p: vec3, size: f32, seed: u32) -> StoneShape {
+    let small = size < 0.25
+    let up = vec3(0.0, 1.0, 0.0)
+    let major = bearing(seed + 32u32)
+    let minor = vec3(-major.z, 0.0, major.x)
+    let tint = 0.53 + hash(seed + 19u32) * 0.65
+    let width = 0.42 + hash(seed + 3u32) * 0.43
+    let rise = 0.21 + hash(seed + 8u32) * 0.47
+    let slope = major * (hash(seed + 9u32) * 0.41 - 0.205) + minor * (hash(seed + 6u32) * 0.4 - 0.2)
+    let top = (up - slope).normalize()
+    let corners = [vec2(1.0, 0.28), vec2(0.63, 0.9), vec2(-0.23, 1.0), vec2(-0.88, 0.65), vec2(-1.0, -0.3), vec2(-0.55, -0.91), vec2(0.21, -1.0), vec2(0.91, -0.71)]
+    let bands = if small {
+        2usize
+    } else {
+        4usize
+    }
+    let sides = if small {
+        6usize
+    } else {
+        8usize
+    }
+    let mut shape = StoneShape {
+        points: [vec3(0.0); 33],
+        normals: [vec3(0.0); 33],
+        shades: [0.0; 33],
+        sides,
+        bands,
+    }
+    let mut a = vec2(1.0, 0.0)
+    for j in 0usize..sides {
+        let k = seed + j.to_u32() * 13u32
+        let c = if small {
+            a
+        } else {
+            corners[j]
+        }
+        let rim = (major * c.x + minor * (width * c.y)) * (0.81 + 0.27 * hash(k + 21u32))
+        let radial = (major * c.x + minor * (c.y / width)).normalize()
+        let plane = if abs(c.x) > abs(c.y) {
+            major * sign(c.x)
+        } else {
+            minor * sign(c.y)
+        }
+        let outward = if small {
+            radial
+        } else {
+            (radial * 0.42 + plane * 0.58).normalize()
+        }
+        let shoulder = 0.42 + hash(k + 45u32) * 0.41
+        for i in 0usize..bands {
+            let tier = if small {
+                i * 3usize
+            } else {
+                i
+            }
+            let profile = match tier {
+                0usize => vec3(-0.79, 0.79, -0.18),
+                1usize => vec3(0.09, 1.0, 0.12),
+                2usize => vec3(shoulder, 0.95, 0.23),
+                _ => vec3(0.95, 0.62 + 0.22 * hash(k + 8u32), 0.97),
+            }
+            let shelf = rim * profile.y + minor * (0.13 * profile.x)
+            let y = rise * profile.x + dot(slope, shelf) + 0.047 * (hash(k + 31u32) - 0.5)
+            let mut point = p + (shelf + up * y) * size
+            if tier == 0usize {
+                point.y = min(point.y, ground(h, point.x, point.z) - 0.12 * size)
+            }
+            let shade = tint * (0.56 + 0.4 * profile.x + 0.14 * hash(k))
+            let blend = if small && tier == 3usize {
+                0.47
+            } else {
+                profile.z
+            }
+            let slot = j * bands + i
+            shape.points[slot] = point
+            shape.normals[slot] = (outward * (1.0 - blend) + top * blend).normalize()
+            shape.shades[slot] = shade
+        }
+        a = vec2(0.5 * a.x - 0.8660254 * a.y, 0.8660254 * a.x + 0.5 * a.y)
+    }
+    let cap = sides * bands
+    shape.points[cap] = p + up * (size * rise)
+    shape.normals[cap] = top
+    shape.shades[cap] = tint
+    shape
+}
+
+pub fn stone(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], p: vec3, size: f32, seed: u32, grid: vec2) {
+    let shape = stone_shape(h, p, size, seed)
+    materialize(mut v, mut ids, mut m, shape, grid, 1.0)
+}
+
+fn materialize(mut v: [f32], mut ids: [u32], mut m: Mesh, shape: StoneShape, grid: vec2, kind: f32) {
+    let first = m.vertex
+    let sides = shape.sides
+    let bands = shape.bands
+    let cap = first + sides * bands
+    for i in 0usize..sides * bands + 1usize {
+        let data = vec4(kind, shape.shades[i], grid.x, grid.y)
+        vertex(mut v, mut m, shape.points[i], shape.normals[i], data)
+    }
+    for j in 0usize..sides {
+        let a = first + j * bands
+        let b = first + (j + 1usize) % sides * bands
+        for i in 1usize..bands {
+            face(mut ids, mut m, a + i - 1usize, a + i, b + i - 1usize)
+            face(mut ids, mut m, b + i - 1usize, a + i, b + i)
+        }
+        face(mut ids, mut m, cap, b + bands - 1usize, a + bands - 1usize)
+    }
+}
+
+fn scree(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], p: vec2, seed: u32, radius: f32, bank: f32) {
+    let gravel = ramp(0.16, 0.83, field(p * 0.87))
+    let count = (1.0 + 10.0 * bank * gravel + 5.0 * radius).trunc_i32().to_usize()
+    for i in 0usize..count {
+        let k = seed + 1931u32 + i.to_u32() * 103u32
+        let offset = vec2(hash(k), hash(k + 1u32)) * 2.0 - vec2(1.0)
+        let q = p + offset * (0.52 + 0.73 * radius)
+        let y = ground(h, q.x, q.y)
+        let chance = hash(k + 4u32)
+        let size = 0.019 + chance * chance * (0.128 + 0.1 * min(1.0, radius))
+        stone(mut v, mut ids, mut m, h, vec3(q.x, y, q.y), size, k, vec2(-256.0))
+    }
+}
+
+fn blade(mut v: [f32], mut ids: [u32], mut m: Mesh, root: vec3, direction: vec3, size: vec3, tint: f32) {
+    let start = m.vertex
+    let edge = vec3(direction.z, 0.0, -direction.x) * size.x
+    let up = vec3(0.0, size.y, 0.0)
+    let lean = direction * size.z
+    let mid = root + up * 0.68 + lean * 0.24
+    let tip = root + up + lean
+    let normal = (direction + vec3(0.0, 0.31, 0.0)).normalize()
+    let sky = (direction + vec3(0.0, 1.45, 0.0)).normalize()
+    vertex(mut v, mut m, root - edge, normal, vec4(17.0, tint, 0.0, 0.0))
+    vertex(mut v, mut m, root + edge, normal, vec4(17.0, tint, 0.0, 0.0))
+    vertex(mut v, mut m, mid - edge * 0.73, sky, vec4(17.0, tint, 0.52, size.y * 0.74))
+    vertex(mut v, mut m, mid + edge * 0.73, sky, vec4(17.0, tint, 0.52, size.y * 0.74))
+    vertex(mut v, mut m, tip, sky, vec4(17.0, tint, 1.0, size.y))
+    cell(mut ids, mut m, start, 2usize)
+    face(mut ids, mut m, start + 2usize, start + 4usize, start + 3usize)
+}
+
+// Two crossing ribbons keep each stem slender from any bearing. Seed bracts
+// share the stem's wind weights where they meet it.
+fn plume(mut v: [f32], mut ids: [u32], mut m: Mesh, root: vec3, height: f32, seed: u32) {
+    let side = bearing(seed)
+    let up = vec3(0.0, 1.0, 0.0)
+    let axis = up + side * (0.048 + 0.18 * hash(seed + 4u32))
+    let stalk = root + axis * height
+    let tip = axis + side * 0.18
+    let width = 0.004 + height * 0.005
+    let normal = (up + side).normalize()
+    for j in 0usize..2usize {
+        let rim = if j == 0usize {
+            side
+        } else {
+            vec3(side.z, 0.0, -side.x)
+        }
+        let edge = rim * width
+        let start = m.vertex
+        vertex(mut v, mut m, root - edge, normal, vec4(17.0, 0.85, 0.0, 0.0))
+        vertex(mut v, mut m, root + edge, normal, vec4(17.0, 0.85, 0.0, 0.0))
+        vertex(mut v, mut m, stalk - edge * 0.62, normal, vec4(17.0, 1.21, 0.79, height))
+        vertex(mut v, mut m, stalk + edge * 0.62, normal, vec4(17.0, 1.21, 0.79, height))
+        cell(mut ids, mut m, start, 2usize)
+        for i in 0usize..4usize {
+            let t = i.to_f32() / 3.0
+            let p = stalk + tip * (t * 0.19 * height)
+            let radius = 0.42 + 7.2 * t * (1.0 - t)
+            let data = vec4(17.0, 1.58 + 0.15 * t, 0.79 + 0.21 * t, height)
+            vertex(mut v, mut m, p - edge * radius, normal, data)
+            vertex(mut v, mut m, p + edge * radius, normal, data)
+            if i > 0usize {
+                cell(mut ids, mut m, start + 2usize + i * 2usize, 2usize)
+            }
+        }
+    }
+    for i in 0usize..9usize {
+        let k = seed + i.to_u32() * 7u32
+        let t = i.to_f32() * 0.096
+        let reach = 0.032 + 0.042 * hash(k + 2u32)
+        let p = stalk + tip * (t * 0.19 * height)
+        let offset = bearing(k + 3u32) * (width * (2.8 + 2.5 * hash(k + 6u32)))
+        let start = m.vertex
+        let a = vec4(17.0, 1.56, 0.79 + 0.21 * t, height)
+        vertex(mut v, mut m, p, normal, a)
+        vertex(mut v, mut m, p + offset * 0.74 + tip * (height * 0.021), normal, a)
+        vertex(mut v, mut m, p + offset + tip * (height * reach), up, vec4(17.0, 1.78, 0.86 + 0.21 * t, height))
+        face(mut ids, mut m, start, start + 1usize, start + 2usize)
+    }
+}
+
+fn rushes(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], p: vec2, seed: u32) {
+    let vigor = 0.76 + 0.65 * hash(seed + 41u32)
+    let stems = 2usize + (hash(seed + 23u32) * 4.0).trunc_i32().to_usize()
+    for j in 0usize..stems {
+        let k = seed + j.to_u32() * 283u32
+        let q = p + (vec2(hash(k + 13u32), hash(k + 17u32)) - vec2(0.5)) * 0.66
+        let root = vec3(q.x, ground(h, q.x, q.y) - 0.055, q.y)
+        let height = vigor * (0.82 + 0.39 * hash(k + 5u32))
+        if j < 3usize {
+            plume(mut v, mut ids, mut m, root, height, k)
+        }
+        for i in 0usize..13usize {
+            let key = k + i.to_u32() * 17u32
+            let length = height * (0.29 + 0.61 * hash(key + 2u32))
+            let width = 0.012 + hash(key + 3u32) * 0.014
+            let size = vec3(width, length, height * 0.63 - 0.53 * length)
+            blade(mut v, mut ids, mut m, root, bearing(key), size, 0.67 + hash(key + 4u32) * 0.53)
+        }
+    }
+}
+
+fn meadow(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], p: vec2, seed: u32, grove: f32) {
+    let count = (22.0 + grove * 21.0).trunc_i32().to_usize()
+    for i in 0usize..count {
+        let k = seed + i.to_u32() * 229u32
+        let tussock = p + vec2(hash(k + 16u32), hash(k + 17u32))
+        let moisture = field(tussock * 1.45)
+        let tint = 0.62 + (1.0 - moisture) * 0.43 + 0.21 * hash(k + 14u32)
+        let growth = (0.16 + 0.24 * grove) * (0.54 + 0.74 * moisture)
+        for j in 0usize..4usize {
+            let a = k + j.to_u32() * 47u32
+            let root = tussock + (vec2(hash(a + 12u32), hash(a + 13u32)) - vec2(0.5)) * 0.127
+            let y = ground(h, root.x, root.y)
+            if y < 0.21 {
+                continue
+            }
+            let foot = vec3(root.x, y - 0.023, root.y)
+            let length = growth * (0.48 + hash(a + 1u32))
+            let width = 0.0043 + hash(a + 3u32) * 0.0072
+            let bend = length * (0.19 + 0.78 * hash(a + 4u32))
+            blade(mut v, mut ids, mut m, foot, bearing(a + 5u32), vec3(width, length, bend), tint + hash(a + 7u32) * 0.14)
+            if j == 0usize && hash(a + 11u32) < 0.014 && y > 0.43 {
+                plume(mut v, mut ids, mut m, foot, 0.21 + 1.13 * growth, a + 331u32)
+            }
+        }
+    }
+}
+
+// Folded leaf blades share the grass material. The integral tint bands
+// above two select dry litter, agave, fern and winter sedge respectively.
+fn fallen_leaves(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], p: vec2, seed: u32) {
+    let up = vec3(0.0, 1.0, 0.0)
+    for i in 0usize..13usize {
+        let k = seed + i.to_u32() * 51u32
+        let q = p + vec2(hash(k), hash(k + 1u32))
+        let d = bearing(k + 4u32)
+        let length = 0.062 + hash(k + 9u32) * 0.103
+        let end = q + d.xz * length
+        let base = vec3(q.x, ground(h, q.x, q.y) + 0.009, q.y)
+        let tip = vec3(end.x, ground(h, end.x, end.y) + 0.019, end.y)
+        let span = vec3(-d.z, 0.0, d.x) * (length * 0.38)
+        let middle = base + (tip - base) * 0.42
+        let ridge = middle + up * (length * 0.092)
+        let hue = 2.01 + 0.97 * hash(k + 7u32)
+        let start = m.vertex
+        vertex(mut v, mut m, base, up, vec4(17.0, hue, 0.34, 0.0))
+        vertex(mut v, mut m, middle + span, up + d * 0.37, vec4(17.0, hue, 0.67, 0.0))
+        vertex(mut v, mut m, ridge, up, vec4(17.0, hue, 1.0, 0.0))
+        vertex(mut v, mut m, middle - span, up - d * 0.4, vec4(17.0, hue, 0.47, 0.0))
+        vertex(mut v, mut m, tip, up, vec4(17.0, hue, 0.78, 0.0))
+        face(mut ids, mut m, start, start + 1usize, start + 2usize)
+        face(mut ids, mut m, start + 1usize, start + 4usize, start + 2usize)
+        face(mut ids, mut m, start + 2usize, start + 4usize, start + 3usize)
+        face(mut ids, mut m, start, start + 2usize, start + 3usize)
+    }
+}
+
+// New spears stand upright at the centre. Older leaves open into a rosette.
+fn agave(mut v: [f32], mut ids: [u32], mut m: Mesh, foot: vec3, seed: u32) {
+    let scale = 0.31 + 0.65 * hash(seed + 79u32)
+    for i in 0usize..25usize {
+        let k = seed + i.to_u32() * 59u32
+        let age = i.to_f32() / 25.0
+        let angle = age * 59.99 + hash(k) * 0.51
+        let direction = vec3(angle.cos(), 0.0, angle.sin())
+        let root = foot + direction * (0.087 * age * scale)
+        let span = scale * (0.74 + 0.3 * hash(k + 14u32))
+        let size = vec3(0.055, 0.93 - age * 0.77, 0.13 + age * 0.68) * span
+        blade(mut v, mut ids, mut m, root, direction, size, 3.11 + age * 0.76)
+    }
+    if hash(seed + 71u32) > 0.82 {
+        plume(mut v, mut ids, mut m, foot, scale * 1.65, seed + 783u32)
+    }
+}
+
+fn fern(mut v: [f32], mut ids: [u32], mut m: Mesh, foot: vec3, seed: u32) {
+    let scale = 0.28 + 0.53 * hash(seed + 21u32)
+    for i in 0usize..6usize {
+        let k = seed + i.to_u32() * 47u32
+        let axis = bearing(k)
+        let right = vec3(-axis.z, 0.0, axis.x)
+        let size = vec3(0.012, 0.44 + 0.71 * hash(k + 3u32), 0.63 + 0.49 * hash(k + 5u32)) * scale
+        let tint = 4.16 + 0.46 * hash(k + 6u32)
+        blade(mut v, mut ids, mut m, foot, axis, size, tint)
+        for j in 1usize..7usize {
+            let t = j.to_f32() / 7.0
+            let y = size.y * min(1.36 * t, 0.36 + 0.64 * t)
+            let x = size.z * max(0.48 * t, 1.52 * t - 0.52)
+            let stem = foot + axis * x + vec3(0.0, y, 0.0)
+            let span = scale * (1.0 - t * 0.79)
+            let leaf = vec3(0.039, 0.103, 0.27) * span
+            blade(mut v, mut ids, mut m, stem, axis * 0.42 + right * 0.91, leaf, tint + t * 0.23)
+            blade(mut v, mut ids, mut m, stem, axis * 0.42 - right * 0.91, leaf, tint + t * 0.25)
+        }
+    }
+}
+
+// Derive seeds from metre cells so shifting the local mesh never
+// restarts a falling leaf or a flake that is already in view.
+fn airborne(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], origin: vec2) {
+    for i in 0usize..1764usize {
+        let cell = origin + vec2((i % 42usize).to_f32() - 21.0, (i / 42usize).to_f32() - 21.0)
+        let seed = ((cell.y + 256.0).trunc_i32().to_u32() * 521u32 + (cell.x + 256.0).trunc_i32().to_u32()) * 2411u32
+        let region = biome(cell + m.offset)
+        if region == 0 || region == 3 {
+            continue
+        }
+        let frost = region == 2
+        let amount = if frost {
+            2usize
+        } else {
+            1usize
+        }
+        if !frost && hash(seed) > 0.29 {
+            continue
+        }
+        for j in 0usize..amount {
+            let key = seed + 409u32 * j.to_u32()
+            let point = cell + vec2(hash(key + 5u32), hash(key + 6u32))
+            let base = max(0.01, ground(h, point.x, point.y))
+            let size = if frost {
+                0.009
+            } else if region == 1 {
+                0.056
+            } else if region == 4 {
+                0.024
+            } else {
+                0.012
+            }
+            let kind = match region {
+                1 => 40.0,
+                2 => 39.0,
+                4 => 41.0,
+                _ => 42.0,
+            }
+            mote(mut v, mut ids, mut m, vec3(point.x, base, point.y), key, kind, size * (0.51 + 0.75 * hash(key + 49u32)))
+        }
+    }
+}
+
+fn undergrowth(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], g: Game, route: [f32]) {
+    let origin = vec2(g.eye.x.floor(), g.eye.z.floor())
+    let circuit = route.len() > 0usize
+    if !circuit {
+        airborne(mut v, mut ids, mut m, h, origin)
+    }
+    let mut paved = [0u32; 4608]
+    pavement(g, h, mut paved)
+    let side = if circuit { 384usize } else { 102usize }
+    let first = if circuit { vec2(-192.0) } else { origin - vec2(51.0) }
+    for i in 0usize..side * side {
+        let grid = first + vec2((i % side).to_f32(), (i / side).to_f32())
+        let p = grid - origin
+        let mut dist = dot(p, p)
+        if circuit {
+            let d = ground(route, grid.x + 0.5, grid.y + 0.5)
+            if d < 7.12 || d > 27.0 {
+                continue
+            }
+            let range = d * 1.62 + 5.2
+            dist = range * range
+        }
+        if dist > 2401.0 {
+            continue
+        }
+        let rock = deposit(g, h, paved, grid, false)
+        if !rock.exposed {
+            continue
+        }
+        let seed = rock.seed
+        let q = vec2(rock.center.x, rock.center.z)
+        let y = rock.center.y
+        let region = biome(q + m.offset)
+        let grove = field(grid * 0.163 + vec2(70.0))
+        let bank = rock.bank
+        let size = rock.size
+        if size > 0.0 && !rock.depleted {
+            stone(mut v, mut ids, mut m, h, rock.center, size, seed, grid)
+        }
+        if dist < 841.0 && (bank > 0.03 || size > 0.27) && (region != 5 || hash(seed + 64u32) < 0.25) {
+            scree(mut v, mut ids, mut m, h, q, seed, size, bank)
+        }
+        if y > -0.34 && y < 0.34 && dist < 1225.0 && size < 0.37 {
+            let wetland = ramp(0.41, 0.76, field(grid * 0.39 + vec2(27.0)))
+            let inlet = abs(q.x - 2.75) < 0.69 || abs(q.x + 3.55) < 0.61
+            if hash(seed + 6u32) < 0.57 * wetland || inlet && abs(q.y + 10.2) < 0.61 {
+                rushes(mut v, mut ids, mut m, h, q, seed + 3271u32)
+            }
+        }
+        if y < 0.23 {
+            continue
+        }
+        let foot = rock.center - vec3(0.0, 0.038, 0.0)
+        let chance = hash(seed + 64u32)
+        if region == 2 {
+            if size < 0.24 && chance < 0.066 && grove > 0.28 {
+                let s = 0.17 + 0.53 * grove
+                card(mut v, mut ids, mut m, 3, foot, vec2(s * 1.72, s * 0.72), 0.96, 1.0)
+            }
+            if dist < 256.0 && chance > 0.72 {
+                for n in 0usize..11usize {
+                    let k = seed + n.to_u32() * 29u32
+                    let s = 0.29 + hash(k + 11u32) * 0.89
+                    blade(mut v, mut ids, mut m, foot, bearing(k), vec3(0.006, 0.26, 0.16) * s, 5.0 + s * 0.7)
+                }
+            }
+            continue
+        }
+        if region == 3 {
+            if abs(ground(h, q.x + 0.45, q.y) - y) > 0.43 || abs(ground(h, q.x, q.y + 0.45) - y) > 0.43 {
+                continue
+            }
+            if dist < 676.0 && chance < 0.068 && size == 0.0 {
+                agave(mut v, mut ids, mut m, foot, seed)
+            } else if chance > 0.91 + 0.065 * grove {
+                let s = 0.26 + hash(seed + 11u32) * 0.54
+                card(mut v, mut ids, mut m, 3, foot, vec2(s * 1.78, s), 1.24, 1.0)
+            } else if chance < 0.22 && grove > 0.42 {
+                card(mut v, mut ids, mut m, 4, foot, vec2(0.71, 0.41), 1.66, 1.0)
+            }
+            continue
+        }
+        if region == 1 && dist < 124.0 && grove > 0.23 {
+            fallen_leaves(mut v, mut ids, mut m, h, grid, seed + 891u32)
+        }
+        if region == 5 && dist < 167.0 && chance > 0.68 && size < 0.22 {
+            fern(mut v, mut ids, mut m, foot, seed + 113u32)
+        }
+        if hash(seed + 2u32) > 0.94 && grove > 0.48 || region == 5 && chance < 0.17 {
+            let s = 0.61 + hash(seed + 11u32) * 0.78
+            card(mut v, mut ids, mut m, 3, vec3(q.x, y - 0.12, q.y), vec2(s * 1.45, s), 1.08, 1.0)
+        }
+        if dist < 113.0 && (region == 0 || region == 4 || chance < 0.31) {
+            meadow(mut v, mut ids, mut m, h, grid, seed + 17423u32, grove)
+        }
+        let density = if dist < 256.0 {
+            11usize
+        } else if dist < 784.0 {
+            4usize
+        } else {
+            1usize
+        }
+        for j in 0usize..density {
+            let k = seed + j.to_u32() * 17u32
+            let site = grid + vec2(hash(k + 5u32), hash(k + 6u32))
+            let py = ground(h, site.x, site.y)
+            if py < 0.24 || abs(py - y) > 0.52 || (site - q).len() < size * 0.73 {
+                continue
+            }
+            // Local colonies of daisies and lupines leave open grass between them.
+            let patch = field(site * 0.82 + vec2(37.0))
+            let bloom = if region == 4 {
+                0.052 + 0.52 * ramp(0.36, 0.83, patch)
+            } else if region == 1 || region == 5 {
+                0.004
+            } else {
+                0.045 + ramp(0.46, 0.77, patch) * (0.17 + 0.27 * grove)
+            }
+            let flower = hash(k + 7u32) < bloom
+            let id = if !flower {
+                4
+            } else if hash(k + 8u32) > grove {
+                6
+            } else {
+                5
+            }
+            let boost = if region == 4 && flower {
+                1.22
+            } else if region == 1 {
+                0.41
+            } else if flower {
+                1.08
+            } else {
+                0.73
+            }
+            let s = (0.18 + grove * 0.38 + hash(k + 9u32) * 0.32) * boost
+            let f = if hash(k + 10u32) < 0.5 {
+                1.0
+            } else {
+                -1.0
+            }
+            let tint = 0.86 + 0.45 * hash(k + 11u32)
+            let width = s * (0.88 + hash(k + 12u32) * 0.53)
+            card(mut v, mut ids, mut m, id, vec3(site.x, py - 0.049, site.y), vec2(width, s), tint, f)
+        }
+    }
+}
+
+// A cave spire has the same eight four-point radial profiles as a boulder.
+// The picking cache and fracture animation consume this exact geometry.
+fn prism_shape(p: vec3, size: f32, seed: u32) -> StoneShape {
+    let mut crystal = StoneShape {
+        points: [vec3(0.0); 33],
+        normals: [vec3(0.0); 33],
+        shades: [0.0; 33],
+        sides: 8usize,
+        bands: 4usize,
+    }
+    let up = vec3(0.0, 1.0, 0.0)
+    let lean = bearing(seed + 35u32) * (0.12 + 0.39 * hash(seed + 61u32))
+    let axis = (up + lean).normalize()
+    let east = cross(axis, vec3(0.0, 0.0, 1.0)).normalize()
+    let north = cross(axis, east)
+    let radius = size * (0.131 + 0.068 * hash(seed + 41u32))
+    let length = size * (0.85 + 0.51 * hash(seed + 29u32))
+    let rotation = hash(seed + 39u32) * 6.283185
+    for j in 0usize..8usize {
+        let a = rotation + j.to_f32() * 0.785398
+        let side = east * a.cos() + north * a.sin()
+        let cut = 0.69 + hash(seed + j.to_u32() * 23u32) * 0.19
+        for i in 0usize..4usize {
+            let profile = match i {
+                0usize => vec3(-0.29, 1.15, 0.0),
+                1usize => vec3(0.083, 1.0, 0.16),
+                2usize => vec3(cut, 0.93, 0.76),
+                _ => vec3(0.94, 0.34, 0.92),
+            }
+            let k = j * 4usize + i
+            crystal.points[k] = p + axis * (length * profile.x) + side * (profile.y * radius)
+            crystal.normals[k] = side
+            crystal.shades[k] = profile.z
+        }
+    }
+    crystal.points[32] = p + axis * length + east * (radius * 0.094)
+    crystal.normals[32] = axis
+    crystal.shades[32] = 1.0
+    crystal
+}
+
+fn cavern_roof(p: vec2, aperture: f32) -> f32 {
+    let drape = field(p * 0.36 + vec2(83.0))
+    vault(p) + 0.81 * drape - 0.157 + 3.71 * ramp(-2.7, 0.27, aperture)
+}
+
+// Roof and floor use precisely the simulation diagonals. Holes in the roof
+// also cut the sun's depth pass so light reaches water through real openings.
+fn limestone(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], roof: bool) {
+    let facing = if roof {
+        -1.0
+    } else {
+        1.0
+    }
+    let kind = if roof {
+        43.0
+    } else {
+        0.0
+    }
+    for i in 0usize..148225usize {
+        let p = vec2((i % 385usize).to_f32(), (i / 385usize).to_f32()) - vec2(192.0)
+        let aperture = if roof {
+            vent(p)
+        } else {
+            0.0
+        }
+        let elevation = if roof {
+            cavern_roof(p, aperture)
+        } else {
+            h[i]
+        }
+        let flood = field(p * 0.033 + vec2(27.1, 71.1))
+        vertex(mut v, mut m, vec3(p.x, elevation, p.y), vec3(0.0, facing, 0.0), vec4(kind, 1.0, aperture, flood))
+    }
+    for j in 1usize..384usize {
+        for i in 1usize..384usize {
+            let k = j * 385usize + i
+            let index = k * 10usize
+            let mid = v[index + 1usize]
+            let a = point(v, k - 1usize)
+            let b = point(v, k + 1usize)
+            let c = point(v, k - 385usize)
+            let d = point(v, k + 385usize)
+            if roof || min(min(mid, b.y), min(d.y, h[k + 386usize])) < 33.0 {
+                cell(mut ids, mut m, k, 385usize)
+            }
+            let n = cross(d - c, b - a).normalize() * facing
+            v[index + 3usize] = n.x
+            v[index + 4usize] = n.y
+            v[index + 5usize] = n.z
+            let concavity = (a.y + b.y + c.y + d.y - mid * 4.0) * facing
+            v[index + 7usize] = clamp(0.96 - concavity * 0.31, 0.32, 1.16)
+        }
+    }
+}
+
+// Flowstone accretes asymmetrically around each drip. Radial flutes remain
+// aligned down the full length, from the broad skirt to the narrow tip.
+pub fn dripstone(mut v: [f32], mut ids: [u32], mut m: Mesh, anchor: vec3, length: f32, radius: f32, seed: u32) {
+    let first = m.vertex
+    let up = vec3(0.0, length, 0.0)
+    let axis = bearing(seed + 47u32) * ((hash(seed + 57u32) - 0.5) * 0.89 * radius)
+    let angle = hash(seed + 18u32) * 6.28318
+    let color = 0.59 + 0.67 * hash(seed + 21u32)
+    let points = if radius < 0.22 {
+        5usize
+    } else {
+        11usize
+    }
+    for j in 0usize..points {
+        let theta = angle + j.to_f32() * 6.283185 / points.to_f32()
+        let dir = vec3(theta.cos(), 0.0, theta.sin())
+        let k = seed + j.to_u32() * 13u32
+        let rib = radius * (0.58 + 0.69 * hash(k))
+        for i in 0usize..4usize {
+            let profile = match i {
+                0usize => vec3(-0.31, 1.86, 0.37),
+                1usize => vec3(0.11 + 0.08 * hash(k + 4u32), 0.53, 0.71),
+                2usize => vec3(0.47 + hash(k + 1u32) * 0.19, 0.33, 0.98),
+                _ => vec3(1.0, 0.003, 1.11),
+            }
+            let position = anchor + up * profile.x + axis * (profile.x * profile.x) + dir * (rib * profile.y)
+            let normal = (dir + vec3(0.0, radius / length, 0.0)).normalize()
+            vertex(mut v, mut m, position, normal, vec4(48.0, color * profile.z, profile.x, hash(k)))
+        }
+        let a = first + 4usize * j
+        let b = first + 4usize * ((j + 1usize) % points)
+        for i in 0usize..3usize {
+            face(mut ids, mut m, a + i, b + i, a + i + 1usize)
+            face(mut ids, mut m, b + i, b + i + 1usize, a + i + 1usize)
+        }
+    }
+}
+
+/// What water has built at one site of a cavern: a stalactite of some length
+/// and radius, and on the floor below it sometimes a stalagmite.
+@copy
+pub struct Drip {
+    pub at: vec2,
+    pub seed: u32,
+    /// How far it hangs from the roof, or 0 for a dry site.
+    pub span: f32,
+    pub radius: f32,
+    /// Height of the stalagmite, or 0 for none.
+    pub height: f32,
+    /// Radius of the stalagmite.
+    pub girth: f32,
+}
+
+pub fn drip(h: [f32], grid: vec2) -> Drip {
+    let seed = site(grid)
+    let p = grid + vec2(hash(seed), hash(seed + 1u32))
+    let dry = Drip { at: p, seed, span: 0.0, radius: 0.0, height: 0.0, girth: 0.0 }
+    let cluster = field(grid * 0.112 + vec2(16.7, 44.9))
+    if max(abs(grid.x), abs(grid.y)) > 186.0 || hash(seed + 87u32) > 0.07 + 0.42 * cluster * cluster {
+        return dry
+    }
+    let y = ground(h, p.x, p.y)
+    let gap = vault(p) - max(0.0, y)
+    if gap < 4.1 || vent(p) > -1.43 {
+        return dry
+    }
+    let size = hash(seed + 9u32)
+    let span = min(gap * 0.52, 0.68 + size * size * (2.34 + 0.27 * gap))
+    let radius = 0.095 + span * (0.057 + 0.104 * hash(seed + 3u32))
+    let height = if y < 4.2 && span > 1.4 && hash(seed + 62u32) > 0.58 && p.len_sq() > 20.0 {
+        min(1.52, span * 0.31)
+    } else {
+        0.0
+    }
+    Drip { span, radius, height, girth: radius * 0.65, ..dry }
+}
+
+fn pendants(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], eye: vec3) {
+    let anchor = vec2(eye.x.floor(), eye.z.floor())
+    for i in 0usize..28224usize {
+        let grid = anchor + vec2((i % 168usize).to_f32(), (i / 168usize).to_f32()) - vec2(84.0)
+        let distance = (grid - anchor).len_sq()
+        if distance > 6889.0 {
+            continue
+        }
+        let d = drip(h, grid)
+        if d.span == 0.0 {
+            continue
+        }
+        let p = d.at
+        let root = vec3(p.x, cavern_roof(p, vent(p)) + 0.17, p.y)
+        dripstone(mut v, mut ids, mut m, root, -d.span, d.radius, d.seed)
+        if distance < 1369.0 && d.radius > 0.21 {
+            for j in 0usize..3usize {
+                let a = d.seed + j.to_u32() * 41u32 + 59u32
+                let side = bearing(a) * d.radius * 0.91
+                let reach = d.span * (0.23 + 0.52 * hash(a + 4u32))
+                let q = p + side.xz
+                let origin = vec3(q.x, cavern_roof(q, vent(q)) + 0.22, q.y)
+                dripstone(mut v, mut ids, mut m, origin, -reach, d.radius * 0.48, a)
+            }
+        }
+        if d.height > 0.0 {
+            let foot = vec3(p.x, ground(h, p.x, p.y) - 0.021, p.y)
+            dripstone(mut v, mut ids, mut m, foot, d.height, d.girth, d.seed + 764u32)
+        }
+    }
+}
+
+fn geodes(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], g: Game) {
+    let anchor = vec2(g.eye.x.floor(), g.eye.z.floor())
+    let mut paved = [0u32; 4608]
+    pavement(g, h, mut paved)
+    for i in 0usize..20164usize {
+        let grid = anchor + vec2((i % 142usize).to_f32(), (i / 142usize).to_f32()) - vec2(71.0)
+        let distance = (grid - anchor).len_sq()
+        if distance > 4900.0 || g.realm != 1 && distance > 1764.0 {
+            continue
+        }
+        let rock = deposit(g, h, paved, grid, g.realm != 1)
+        if !rock.exposed || rock.depleted {
+            continue
+        }
+        let seed = rock.seed
+        let p = rock.center
+        if rock.size >= 1.51 {
+            let primary = prism_shape(p, rock.size, seed)
+            materialize(mut v, mut ids, mut m, primary, grid, 44.0)
+            for j in 0usize..4usize {
+                let k = seed + 751u32 + j.to_u32() * 31u32
+                let side = bearing(k) * (0.17 * rock.size)
+                let offset = p + side
+                let base = if g.realm == 1 {
+                    vec3(offset.x, ground(h, offset.x, offset.z), offset.z)
+                } else {
+                    offset
+                }
+                let shard = prism_shape(base, rock.size * (0.15 + 0.27 * hash(k + 7u32)), k)
+                materialize(mut v, mut ids, mut m, shard, grid, 44.0)
+            }
+        } else if rock.size > 0.0 {
+            stone(mut v, mut ids, mut m, h, p, rock.size, seed, grid)
+        } else if g.realm == 1 && distance < 961.0 && hash(seed + 41u32) > 0.69 {
+            scree(mut v, mut ids, mut m, h, p.xz, seed, 0.0, 0.59)
+        }
+        if p.y < 3.2 && p.y > 0.11 && field(grid * 0.24) > 0.58 && rock.size == 0.0 {
+            let s = 0.11 + 0.36 * hash(seed + 86u32)
+            card(mut v, mut ids, mut m, 3, p - vec3(0.0, 0.06, 0.0), vec2(s * 1.83, s), 0.91, 1.0)
+            if distance < 121.0 && hash(seed + 63u32) < 0.24 {
+                fern(mut v, mut ids, mut m, p, seed)
+            }
+        }
+    }
+}
+
+fn rotate_down(v: vec3, axis: vec3, c: f32, s: f32) -> vec3 {
+    let x = dot(v, axis)
+    let up = vec3(0.0, 1.0, 0.0)
+    v + axis * (x * (c - 1.0) + v.y * s) + up * (v.y * (c - 1.0) - x * s)
+}
+
+// A longer trunk has a longer swing. The same contact drives the canopy,
+// secondary dust and sound, including on sloping ground.
+pub fn landing_time(height: f32) -> f32 {
+    0.83 + sqrt(height) * 0.187
+}
+
+fn cut_center(hit: Strike, height: f32) -> vec3 {
+    let cut = clamp(hit.point.y - hit.origin.y, 0.24, min(2.55, height * 0.39))
+    hit.origin + vec3(0.0, cut, 0.0)
+}
+
+pub fn landing_point(h: [f32], hit: Strike, height: f32) -> vec3 {
+    let cut = cut_center(hit, height)
+    let length = height + hit.origin.y - cut.y
+    let mut best = -10000.0
+    let mut contact = cut
+    for j in 0usize..13usize {
+        let u = 0.32 + j.to_f32() * 0.052
+        let q = cut + hit.direction * (length * u)
+        let y = max(0.0, ground(h, q.x, q.z))
+        let angle = (y + height * 0.044 - cut.y) / (length * u)
+        if angle > best {
+            best = angle
+            contact = vec3(q.x, y, q.z)
+        }
+    }
+    contact
+}
+
+// Duplicate both sides of a cut edge. The first pair retains the original
+// bark coordinates. The other pair faces into the split with radial UVs.
+fn kerf(mut v: [f32], mut m: Mesh, i: usize, j: usize, cut: vec3, axis: vec3, radius: f32) -> usize {
+    let a = point(v, i)
+    let b = point(v, j)
+    let t = (cut.y - a.y) / (b.y - a.y)
+    let p = a + (b - a) * t
+    let offset = (p - cut) / radius
+    let front = max(0.0, dot(offset, axis))
+    let gap = vec3(0.0, 0.002 + radius * min(front, 1.0) * 0.22, 0.0)
+    let up = vec3(0.0, 1.0, 0.0)
+    let mut data = [0.0; 7]
+    for k in 0usize..7usize {
+        data[k] = mix(v[i * 10usize + k + 3usize], v[j * 10usize + k + 3usize], t)
+    }
+    let n = vec3(data[0], data[1], data[2])
+    let bark = vec4(data[3], data[4], data[5], data[6])
+    let end = vec4(26.0, 1.0, vec2(0.5) + offset.xz * 0.424)
+    let start = m.vertex
+    vertex(mut v, mut m, p - gap, n, bark)
+    vertex(mut v, mut m, p + gap, n, bark)
+    vertex(mut v, mut m, p - gap, up, end)
+    vertex(mut v, mut m, p + gap, -up, end)
+    start
+}
+
+fn sever(mut v: [f32], mut ids: [u32], mut m: Mesh, first: usize, cut: vec3, axis: vec3, radius: f32) {
+    let last = m.index
+    let center = m.vertex
+    let up = vec3(0.0, 1.0, 0.0)
+    vertex(mut v, mut m, cut - up * 0.002, up, vec4(26.0, 1.19, 0.5, 0.5))
+    vertex(mut v, mut m, cut + up * 0.002, -up, vec4(26.0, 1.07, 0.5, 0.5))
+    for j in 0usize..(last - first) / 3usize {
+        let k = first + j * 3usize
+        let a = ids[k].to_usize()
+        if v[a * 10usize + 6usize] != 2.0 {
+            continue
+        }
+        let b = ids[k + 1usize].to_usize()
+        let c = ids[k + 2usize].to_usize()
+        let au = point(v, a).y > cut.y
+        let bu = point(v, b).y > cut.y
+        let cu = point(v, c).y > cut.y
+        if au == bu && bu == cu {
+            continue
+        }
+        // Rotate the triangle until the isolated corner is first. Keep
+        // the original winding on the small triangle and the opposite quad.
+        let single = if bu == cu {
+            0usize
+        } else if au == cu {
+            1usize
+        } else {
+            2usize
+        }
+        let x = ids[k + single].to_usize()
+        let y = ids[k + (single + 1usize) % 3usize].to_usize()
+        let z = ids[k + (single + 2usize) % 3usize].to_usize()
+        let side = if point(v, x).y > cut.y {
+            1usize
+        } else {
+            0usize
+        }
+        let l = kerf(mut v, mut m, x, y, cut, axis, radius)
+        let r = kerf(mut v, mut m, x, z, cut, axis, radius)
+        ids[k] = x.to_u32()
+        ids[k + 1usize] = (l + side).to_u32()
+        ids[k + 2usize] = (r + side).to_u32()
+        let lo = l + 1usize - side
+        let ro = r + 1usize - side
+        face(mut ids, mut m, lo, y, z)
+        face(mut ids, mut m, lo, z, ro)
+        // A stray crossing twig is separate from the trunk's growth rings.
+        if (point(v, l) - cut).len() < radius * 1.32 && (point(v, r) - cut).len() < radius * 1.32 {
+            face(mut ids, mut m, center, l + 2usize, r + 2usize)
+            face(mut ids, mut m, center + 1usize, r + 3usize, l + 3usize)
+        }
+    }
+}
+
+// Torn fibres gather along the hinge instead of ringing the entire cut.
+fn fibres(mut v: [f32], mut ids: [u32], mut m: Mesh, cut: vec3, hit: Strike, pivot: vec3, radius: f32, angle: f32) {
+    let axis = hit.direction
+    let across = vec3(-axis.z, 0.0, axis.x)
+    let up = vec3(0.0, 1.0, 0.0)
+    for i in 0usize..37usize {
+        let k = hit.seed.wrapping_add(i.to_u32() * 31u32) & 2147483647u32
+        let width = (0.025 + 0.078 * hash(k + 1u32)) * radius
+        let spread = (hash(k + 2u32) - 0.5) * 1.54
+        let lateral = axis * (hash(k + 3u32) * 0.87 - 0.49) + across * spread
+        let foot = cut + lateral * radius - up * (radius * 0.12)
+        // Each strip bridges the opening until it tears and springs back.
+        let intact = foot + up * (radius * 0.12 + 0.008)
+        let taut = pivot + rotate_down(intact - pivot, axis, angle.cos(), angle.sin())
+        let strain = 0.13 + hash(k + 6u32) * 0.68
+        let tear = ramp(strain - 0.046, strain + 0.021, angle)
+        let h = (0.11 + hash(k + 4u32) * strain) * radius
+        let splinter = intact + (up + axis * 0.32 + lateral * 0.44) * h
+        let tip = taut + (splinter - taut) * tear
+        let tint = 0.65 + 0.65 * hash(k + 5u32)
+        let a = m.vertex
+        vertex(mut v, mut m, foot - across * width, -axis, vec4(26.0, tint, 0.1, 0.0))
+        vertex(mut v, mut m, foot + across * width, -axis, vec4(26.0, tint, 0.2, 0.0))
+        vertex(mut v, mut m, foot + axis * width, across, vec4(26.0, tint * 0.67, 0.3, 0.0))
+        vertex(mut v, mut m, tip, up, vec4(26.0, tint * 1.26, 0.17, 1.0))
+        face(mut ids, mut m, a, a + 1usize, a + 3usize)
+        face(mut ids, mut m, a + 1usize, a + 2usize, a + 3usize)
+        face(mut ids, mut m, a + 2usize, a, a + 3usize)
+    }
+}
+
+// The first impulse scatters needles along the crown. Air drag slows
+// their horizontal motion and a slight roll exposes each sunlit face.
+fn litter(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], hit: Strike, contact: vec3, height: f32, elapsed: f32, broad: bool) {
+    let up = vec3(0.0, 1.0, 0.0)
+    let side = vec3(-hit.direction.z, 0.0, hit.direction.x)
+    let count = 162usize + (height * 8.0).trunc_i32().to_usize()
+    for i in 0usize..count {
+        let k = hit.seed.wrapping_add(i.to_u32() * 103u32) & 2147483647u32
+        let along = 0.13 + 0.74 * hash(k + 10u32)
+        let near = hit.origin + hit.direction * (height * along)
+        let root = near + (contact - near) * hash(k + 2u32) * 0.46
+        let t = elapsed - hash(k + 3u32) * 0.17 - (root.xz - contact.xz).len() * 0.018
+        if t <= 0.0 {
+            continue
+        }
+        let scatter = bearing(k + 4u32)
+        let gust = scatter * (1.56 + 5.5 * hash(k + 6u32)) + hit.direction * 0.62
+        let start = root + side * (height * 0.082 * (2.0 * hash(k + 7u32) - 1.0))
+        let speed = 1.58 + 4.31 * hash(k + 8u32)
+        let lift = 0.09 + hash(k + 9u32) * 0.36
+        let duration = (speed + sqrt(speed * speed + 19.62 * lift)) / 9.81
+        let travel = min(t, duration)
+        let phase = 6.28318 * hash(k + 11u32)
+        let tumble = phase + travel * (5.0 + 9.0 * hash(k + 12u32))
+        let drift = (1.0 - exp(-1.62 * travel)) * 0.61728
+        let q = start + gust * drift + side * (0.074 * sin(tumble) * travel)
+        let floor = max(0.0, ground(h, q.x, q.z))
+        let dy = lift + travel * (speed - 4.905 * travel)
+        let pos = vec3(q.x, floor + 0.014 + dy, q.z)
+        let pitch = sin(tumble * 1.41) * 1.5 * ramp(duration, duration * 0.7, t)
+        let wing = vec3(tumble.cos(), 0.0, tumble.sin())
+        let spine = vec3(-wing.z, 0.0, wing.x) * pitch.cos() + up * pitch.sin()
+        let normal = cross(spine, wing)
+        let fade = ramp(0.0, 0.043, t) * (1.0 - ramp(0.71 + 0.32 * hash(k + 13u32), 1.27, t))
+        let size = fade * (0.061 + 0.071 * hash(k + 14u32)) * (1.0 - ramp(1.37, 1.57, elapsed))
+        if size <= 0.0001 {
+            continue
+        }
+        let hue = 0.45 + 0.83 * hash(k + 15u32)
+        if !broad && i % 7usize == 0usize {
+            spray(mut v, mut ids, mut m, pos, spine * (size * 3.1), vec3(0.0), wing * (size * 1.57), hue, 0.0, vec2(0.0))
+            continue
+        }
+        let width = if broad {
+            0.42
+        } else {
+            0.155
+        }
+        let span = wing * (size * width)
+        let length = spine * size
+        let ridge = pos + normal * (size * 0.09)
+        let j = m.vertex
+        vertex(mut v, mut m, ridge - length * 0.63, normal, vec4(25.0, hue, 0.5, 0.0))
+        vertex(mut v, mut m, pos + span, normal + wing * 0.37, vec4(25.0, hue, 1.0, 0.4))
+        vertex(mut v, mut m, ridge + length * 0.76, normal, vec4(25.0, hue * 1.09, 0.5, 1.0))
+        vertex(mut v, mut m, pos - span, normal - wing * 0.37, vec4(25.0, hue, 0.0, 0.4))
+        face(mut ids, mut m, j, j + 1usize, j + 2usize)
+        face(mut ids, mut m, j, j + 2usize, j + 3usize)
+    }
+}
+
+fn falling(mut v: [f32], mut ids: [u32], mut m: Mesh, h: [f32], t: Tree, hit: Strike, age: f32) {
+    if age >= 3.22 {
+        return
+    }
+    let seed = hit.tree.to_u32() * 2311u32
+    let p = hit.origin
+    let cut = cut_center(hit, t.height)
+    let broad = deciduous(p, seed, m.offset)
+    let radius = if broad {
+        max(0.098, t.height * 0.0154)
+    } else {
+        max(0.12, t.height * 0.018)
+    }
+    let axis = hit.direction
+    let up = vec3(0.0, 1.0, 0.0)
+    let pivot = cut + axis * (radius * 0.76)
+    let duration = landing_time(t.height)
+    let elapsed = age - duration
+    let contact = landing_point(h, hit, t.height)
+    let run = (contact.xz - pivot.xz).len()
+    let landing = atan2(run, contact.y + t.height * 0.044 - pivot.y)
+    // Elastic release, torque around the hinge, then a pair of diminishing
+    // rebounds. The butt breaks free only after the crown takes the load.
+    let u = clamp((age - 0.09) / (duration - 0.09), 0.0, 1.0)
+    let post = max(0.0, elapsed)
+    let crack = sin(age * 27.0) * exp(-age * 6.1)
+    let rebound = 0.093 * abs(sin(14.8 * post)) * exp(-post * 5.77)
+    let angle = landing * u * u * (0.82 + u * 0.18) + crack * 0.017 - rebound
+    let c = angle.cos()
+    let s = angle.sin()
+    let tangent = axis * c - up * s
+    let lag = 0.034 * sin(u * 3.14159) * u + 0.019 * crack - 0.043 * sin(post * 19.7) * exp(-post * 4.65)
+    let slide = axis * (radius * 2.21 * ramp(0.0, 0.34, post))
+    let stop = pivot + axis * (radius * 2.21)
+    let floor = max(0.0, ground(h, stop.x, stop.z))
+    let drop = max(0.0, pivot.y - floor - radius * 0.19)
+    let fall = min(4.905 * post * post, drop)
+    let settle = ramp(0.0, 0.68, post)
+    let start = m.vertex
+    let first = m.index
+    if broad {
+        aspen(mut v, mut ids, mut m, h, p, t.height, seed, 0.0)
+    } else {
+        fir(mut v, mut ids, mut m, h, p, t.height, seed, 0.0, 40.0)
+    }
+    sever(mut v, mut ids, mut m, first, cut, axis, radius)
+    let stump = m.vertex
+    fibres(mut v, mut ids, mut m, cut, hit, pivot, radius, angle)
+    for j in start..m.vertex {
+        let a = j * 10usize
+        let original = point(v, j)
+        let kind = v[a + 6usize]
+        let foliage = kind == 12.0 || kind == 13.0
+        let moving = j < stump && (foliage || original.y > cut.y)
+        let level = clamp((original.y - cut.y) / (t.height - cut.y + p.y), 0.0, 1.0)
+        // Material fractions control consistent coverage in the shadow
+        // and color passes. The high branches are the first to clear.
+        let fade = ramp(2.54 - level * 0.33, 3.21 - level * 0.15, age)
+        v[a + 6usize] = kind + 0.375 * fade
+        if !moving {
+            continue
+        }
+        let turn = rotate_down(original - pivot, axis, c, s)
+        let bend = tangent * (t.height * lag * level * level)
+        let mut pos = pivot + turn + slide - bend - up * (fall * (1.0 - level))
+        if foliage {
+            let flex = v[a + 4usize]
+            let pulse = sin(23.0 * post + level * 4.0) * exp(-post * 4.9)
+            pos += up * (flex * (pulse * ramp(0.0, 0.048, post) * 0.19 - 0.047 * s))
+            if kind == 13.0 {
+                // Keep a little loft in the broadleaf crowns at rest.
+                pos += up * (flex * s * 0.21)
+            }
+            v[a + 4usize] = flex * (1.0 - 0.83 * settle)
+        } else {
+            let n = rotate_down(vec3(v[a + 3usize], v[a + 4usize], v[a + 5usize]), axis, c, s)
+            v[a + 3usize] = n.x
+            v[a + 4usize] = n.y
+            v[a + 5usize] = n.z
+        }
+        if u > 0.54 {
+            let bed = max(0.0, ground(h, pos.x, pos.z))
+            let press = max(0.0, bed - pos.y) * ramp(0.54, 0.96, u)
+            pos += up * (0.95 * press)
+        }
+        v[a] = pos.x
+        v[a + 1usize] = pos.y
+        v[a + 2usize] = pos.z
+    }
+    if elapsed > 0.0 {
+        litter(mut v, mut ids, mut m, h, hit, contact, t.height, elapsed, broad)
+    }
+}
+
+// Rodrigues rotation keeps normals locked to each fragment as it spins.
+fn turn_piece(v: vec3, axis: vec3, c: f32, s: f32) -> vec3 {
+    v * c + cross(axis, v) * s + axis * (dot(axis, v) * (1.0 - c))
+}
+
+fn rubble(mut v: [f32], mut ids: [u32], mut m: Mesh, b: Burst, piece: Piece, age: f32, scale: f32) {
+    let c = piece.angle.cos()
+    let s = piece.angle.sin()
+    let shrink = scale * (1.0 - 0.27 * ramp(0.018, 0.39, age))
+    for j in piece.first..piece.end {
+        let facet = b.faces[j]
+        let n = turn_piece(facet.normal, piece.axis, c, s)
+        let mut center = vec3(0.0)
+        for k in 0usize..facet.count {
+            center += b.corners[facet.start + k]
+        }
+        center = center / facet.count.to_f32()
+        let base = m.vertex
+        for k in 0usize..facet.count {
+            let p = b.corners[facet.start + k]
+            // A narrow bevel joins each plane to the shared corners.
+            // Adjacent faces agree on both position and normal at the rim.
+            let rim = turn_piece(p - piece.size, piece.axis, c, s)
+            let inset = turn_piece(p + (center - p) * 0.098 - piece.size, piece.axis, c, s)
+            // Keep the texture in the solid's original coordinates.
+            let uv = if facet.paint == 26.0 {
+                p.xz * 1.11 + vec2(0.5)
+            } else if b.hit.kind == 3 {
+                vec2(p.z + p.y, p.x)
+            } else {
+                vec2(p.x + p.z * 0.81, p.y + p.z * 0.21)
+            }
+            let inner = base + k * 2usize
+            let next = base + (k + 1usize) % facet.count * 2usize
+            vertex(mut v, mut m, piece.center + inset * shrink, n, vec4(facet.paint, piece.tint, uv))
+            vertex(mut v, mut m, piece.center + rim * (shrink * 0.974), rim.normalize(), vec4(facet.paint, piece.tint * 1.14, uv))
+            face(mut ids, mut m, inner, inner + 1usize, next)
+            face(mut ids, mut m, next, inner + 1usize, next + 1usize)
+            if k >= 2usize {
+                face(mut ids, mut m, base, inner - 2usize, inner)
+            }
+        }
+    }
+}
+
+fn flake(mut v: [f32], mut ids: [u32], mut m: Mesh, piece: Piece, scale: f32) {
+    let axis = piece.axis
+    let c = piece.angle.cos()
+    let s = piece.angle.sin()
+    let spark = piece.material == 28.0
+    let along = if spark {
+        piece.velocity.normalize()
+    } else {
+        turn_piece(vec3(0.0, 1.0, 0.0), axis, c, s)
+    }
+    let across = if spark {
+        cross(along, axis).normalize()
+    } else {
+        turn_piece(vec3(1.0, 0.0, 0.0), axis, c, s)
+    }
+    let p = piece.center
+    let x = across * (piece.size.x * scale)
+    let y = along * (piece.size.y * scale)
+    let z = cross(across, along) * (piece.size.z * scale)
+    let ring = [x - y * 0.17, z + x * 0.23, -x + y * 0.27, -z]
+    let tip = if spark {
+        y
+    } else {
+        y + x * 0.31
+    }
+    let tail = if spark {
+        -y
+    } else {
+        -y - x * 0.49
+    }
+    for i in 0usize..4usize {
+        let a = ring[i]
+        let d = ring[(i + 1usize) % 4usize]
+        for j in 0usize..2usize {
+            let top = if j == 0usize {
+                tip
+            } else {
+                tail
+            }
+            let n = cross(a - top, d - top).normalize()
+            let normal = n * sign(dot(top, n))
+            let tint = vec2(piece.material, piece.tint)
+            let base = m.vertex
+            let t = if j == 0usize {
+                1.0
+            } else {
+                0.0
+            }
+            vertex(mut v, mut m, p + top, normal, vec4(tint, 0.5, t))
+            vertex(mut v, mut m, p + a, normal, vec4(tint, 0.0, 0.55))
+            vertex(mut v, mut m, p + d, normal, vec4(tint, 1.0, 0.55))
+            face(mut ids, mut m, base, base + 1usize, base + 2usize)
+        }
+    }
+}
+
+pub fn impacts(mut v: [f32], mut ids: [u32], h: [f32], trees: [Tree], hits: [Burst], now: f32, g: Game) -> i32 {
+    let mut m = Mesh { vertex: 0usize, index: 0usize, offset: g.offset, realm: g.realm }
+    for i in 0usize..hits.len() {
+        if now >= hits[i].until {
+            continue
+        }
+        let hit = hits[i].hit
+        let age = now - hit.time
+        if hit.tree >= 0 {
+            falling(mut v, mut ids, mut m, h, trees[hit.tree.to_usize()], hit, age)
+        }
+        for j in 0usize..hits[i].count {
+            let piece = hits[i].pieces[j]
+            if age >= piece.life {
+                continue
+            }
+            let scale = 1.0 - ramp(piece.life * 0.57, piece.life, age)
+            if piece.material == 0.0 {
+                rubble(mut v, mut ids, mut m, hits[i], piece, age, scale)
+            } else {
+                flake(mut v, mut ids, mut m, piece, scale)
+            }
+        }
+    }
+    v[v.len() - 1usize] = m.vertex.to_f32()
+    m.index.to_i32()
+}
+
+pub fn roadside(id: i32, mut v: [f32], mut ids: [u32], h: [f32], trees: [Tree], g: Game, route: [f32]) -> i32 {
+    let mut m = Mesh { vertex: 0usize, index: 0usize, offset: g.offset, realm: g.realm }
+    if id == 2 {
+        forest(mut v, mut ids, mut m, h, trees, g, route)
+    } else if id == 3 {
+        undergrowth(mut v, mut ids, mut m, h, g, route)
+    } else {
+        return layer(id, mut v, mut ids, h, trees, g)
+    }
+    v[v.len() - 1usize] = m.vertex.to_f32()
+    m.index.to_i32()
+}
+
+pub fn layer(id: i32, mut v: [f32], mut ids: [u32], h: [f32], trees: [Tree], g: Game) -> i32 {
+    let mut m = Mesh { vertex: 0usize, index: 0usize, offset: g.offset, realm: g.realm }
+    match id {
+        0 => if g.realm == 1 {
+            limestone(mut v, mut ids, mut m, h, true)
+        } else {
+            terrain(mut v, mut ids, mut m, h, true, current(g));
+            wilderness(mut v, mut ids, mut m, current(g))
+        },
+        1 => if g.realm == 1 {
+            limestone(mut v, mut ids, mut m, h, false)
+        } else {
+            terrain(mut v, mut ids, mut m, h, false, current(g))
+        },
+        2 => if g.realm == 1 {
+            pendants(mut v, mut ids, mut m, h, g.eye)
+        } else {
+            forest(mut v, mut ids, mut m, h, trees, g, h[0usize..0usize])
+        },
+        3 => if g.realm == 1 || g.depth > 1.0 {
+            geodes(mut v, mut ids, mut m, h, g)
+        } else {
+            undergrowth(mut v, mut ids, mut m, h, g, h[0usize..0usize])
+        },
+        4 => buildings(mut v, mut ids, mut m, g, h),
+        _ => preview(mut v, mut ids, mut m, g, h),
+    }
+    v[v.len() - 1usize] = m.vertex.to_f32()
+    m.index.to_i32()
+}

@@ -1,0 +1,407 @@
+//! Animals with lives of their own. They feed, drink, sleep, hunt and flee
+//! whether or not the player is near. The parts are kept apart: what they
+//! sense, how they move, what they do all day and how they fight.
+
+use anatomy.{Plan, CHEST, BOAR, BEAR, WOLF}
+
+use sandbox.{Game, Input, Tree, biome, ground, level}
+
+use crate.herd.{Guise, Herd, HEADS, advance, reach, stage as draw}
+
+use crate.sound.{Sound, emit}
+
+use crate.stratum.{burial}
+
+use crate.valley.{ground_color, hash, ramp}
+
+use crate.wake.{Swimmer}
+
+use crate.weather.{climate}
+
+use motion.{Drive, Rig, place, STAND, WATCH, STRIKE, SWIM}
+
+mod compass
+
+mod terrain
+
+mod being
+
+mod species
+
+mod voice
+
+mod flesh
+
+mod gait
+
+mod senses
+
+mod fear
+
+mod combat
+
+mod survival
+
+mod band
+
+mod life
+
+mod memory
+
+mod pack
+
+mod quarrel
+
+pub mod trials
+
+use being.{Animal, Errand, Mode, Target, PLAYER, NOBODY, TARGETS, alive, body, keep}
+
+pub use being.{Wild, Moment}
+
+pub use combat.{pierce}
+
+pub use memory.{RECORD, record}
+
+pub use species.{name}
+
+pub use survival.{rescue}
+
+pub use voice.{stage}
+
+pub fn message(id: i32) -> str {
+    match id {
+        1 => "Ate a ration",
+        2 => "No rations left",
+        3 => "Already full",
+        5 => "Hold strike on the carcass",
+        7 => "Get to the surface",
+        8 => "Starving · Eat a ration",
+        9 => "Hard landing",
+        10 => "Spider defeated",
+        11 => "Parried · Strike now",
+        12 => "Guard softened the blow",
+        14 => "Counterstrike",
+        15 => "Wolves · Fire keeps them away",
+        _ => "",
+    }
+}
+
+/// What the animals need to know about the hour and the sky.
+pub fn moment(g: Game, h: [f32], time: f32, date: f32, daylight: f32) -> Moment {
+    let depth = burial(g, h)
+    Moment {
+        hour: 24.0 * (date - date.floor()),
+        daylight,
+        burial: depth,
+        sky: climate(time, date, g.realm, depth),
+    }
+}
+
+/// Take stock of the country around the player after something was felled,
+/// broken, dug or built.
+pub fn cover(mut w: Wild, g: Game, h: [f32], trees: [Tree]) {
+    terrain.survey(mut w.land, g, h, trees, g.eye.xz - vec2(14.0), g.eye.xz + vec2(14.0))
+    terrain.tend(mut w.land, g)
+}
+
+// The player is somewhere else all of a sudden.
+fn arrive(mut w: Wild, g: Game) {
+    terrain.tend(mut w.land, g)
+    combat.disengage(mut w)
+    w.host.facing = compass.facing(g.yaw)
+    w.notice = 0
+    w.menace = 0.0
+    w.rest = 0.0
+    w.choke = 0.0
+    w.peak = g.eye.y
+    w.echo = 0.0
+    w.tended = 0.0
+    w.you.eye = g.eye
+    w.you.velocity = vec2(0.0)
+}
+
+/// Settle the animals of a region the player has just come to. `kept` is what
+/// a save remembers of them from `hours` ago. On foot, nobody turns up before
+/// the player's eyes, and a pack that was after them follows.
+pub fn reset(mut w: Wild, g: Game, h: [f32], trees: [Tree], kept: [f32], hours: f32, on_foot: bool) {
+    for form in 0usize..w.builds.len() {
+        w.builds[form] = being.measure(form.to_i32())
+    }
+    terrain.survey(mut w.land, g, h, trees, vec2(-192.0), vec2(192.0))
+    arrive(mut w, g)
+    let bands = w.bands
+    let animals = w.animals
+    band.found(mut w, g)
+    memory.recall(mut w, kept, hours)
+    if on_foot {
+        band.pursue(mut w, g, h, bands, animals)
+    }
+    band.populate(mut w, g, h, on_foot)
+}
+
+/// Life goes on around a player who has jumped to another place in the same
+/// region.
+pub fn revisit(mut w: Wild, g: Game, h: [f32]) {
+    arrive(mut w, g)
+    band.release(mut w, g, h)
+    band.populate(mut w, g, h, false)
+}
+
+/// Open a brand-new world on deer beside the lake.
+pub fn welcome(mut w: Wild, h: [f32]) {
+    band.greet(mut w, h)
+}
+
+pub fn step(mut w: Wild, g: Game, h: [f32], mut input: Input, mut sound: Sound, dt: f32, m: Moment, eat: bool) {
+    tick(mut w, g, h, mut input, dt, m, eat)
+    for k in 0usize..w.calls.pending {
+        let c = w.calls.cues[k]
+        emit(mut sound, c.id, c.emitter, c.at, c.gain, c.size, c.detail)
+    }
+    w.calls.pending = 0usize
+}
+
+pub fn tick(mut w: Wild, g: Game, h: [f32], mut input: Input, dt: f32, m: Moment, eat: bool) {
+    w.notice = 0
+    if dt <= 0.0 {
+        return
+    }
+    w.clock += dt
+    senses.observe(mut w, g, h, g.realm == 1 || m.burial > 0.5, dt)
+    survival.survive(mut w, g, input, eat, dt)
+    combat.defend(mut w, g, mut input, dt)
+    combat.fight(mut w, g, mut input, dt)
+    w.mercy = max(0.0, w.mercy - dt)
+    w.tended -= dt
+    if w.tended <= 0.0 {
+        w.tended = 1.0
+        terrain.tend(mut w.land, g)
+    }
+    gait.navigate(mut w, g, h)
+    for b in 0usize..w.bands.len() {
+        band.turn_over(mut w, g, h, b, dt)
+        if w.bands[b].size > 0usize && alive(w.animals[being.leader(w, b)]) {
+            rally(mut w, g, h, b, m, dt)
+        }
+    }
+    for i in 0usize..HEADS {
+        if w.animals[i].form != 0 {
+            live(mut w, g, h, i, m, dt)
+        }
+    }
+    gait.part(mut w, g, h, mut input, dt)
+    life.answer(mut w, dt)
+    w.menace += (quarrel.pressure(w) - w.menace) * min(1.0, 2.5 * dt)
+}
+
+// What a band agrees on.
+fn rally(mut w: Wild, g: Game, h: [f32], b: usize, m: Moment, dt: f32) {
+    w.bands[b].cowed = max(0.0, w.bands[b].cowed - dt)
+    quarrel.embolden(mut w, h, b, m)
+    match w.bands[b].errand {
+        Errand.Harry => {
+            quarrel.harry(mut w, g, h, b, dt)
+            return
+        },
+        Errand.Hunt | Errand.Feed => pack.lead(mut w, b, dt),
+        _ => life.sing(mut w, b, m, dt),
+    }
+    w.bands[b].until -= dt
+    if w.bands[b].until <= 0.0 && !pack.scheme(mut w, b, m) {
+        life.decide(mut w, g, h, b, m)
+    }
+}
+
+// One animal for one step.
+fn live(mut w: Wild, g: Game, h: [f32], i: usize, m: Moment, dt: f32) {
+    let before = w.animals[i].clock
+    if !alive(w.animals[i]) {
+        flesh.moulder(mut w, g, h, i, dt)
+        pack.ravens(mut w, i, m, dt)
+        if w.animals[i].speed > 0.0 {
+            let _ = gait.travel(mut w, g, h, i, dt)
+        }
+        return
+    }
+    pass(mut w.animals[i], dt)
+    flesh.bleed(mut w, i, dt)
+    if !alive(w.animals[i]) {
+        return
+    }
+    let gallop = body(w, i).gallop
+    life.tire(mut w.animals[i], m, gallop, dt)
+    senses.sense(mut w, h, i, m, dt)
+    life.chime(mut w, i, dt)
+    voice.murmur(mut w, i, dt)
+    let arrived = gait.travel(mut w, g, h, i, dt)
+    if w.animals[i].stun > 0.0 {
+        return
+    }
+    if w.animals[i].act == SWIM && w.animals[i].pace <= 0.0 {
+        life.wade_out(mut w, g, h, i)
+    }
+    let a = w.animals[i]
+    if a.act == STRIKE && before < a.span * combat.CONTACT && a.clock >= a.span * combat.CONTACT {
+        if a.mark == PLAYER {
+            quarrel.contact(mut w, g, h, i)
+        } else if a.mark != NOBODY {
+            pack.maul(mut w, i)
+        } else if a.form == BEAR {
+            voice.swat(mut w, i)
+        }
+    }
+    match w.animals[i].mode {
+        Mode.Warn | Mode.Charge | Mode.Circle | Mode.Press | Mode.Withdraw => quarrel.brawl(mut w, g, h, i, m, arrived, dt),
+        _ => if quarrel.provoked(w, i, m) {
+            quarrel.confront(mut w, i)
+        } else if !fear.react(mut w, g, h, i, arrived, dt) {
+            match w.bands[a.band].errand {
+                Errand.Hunt => pack.hunt(mut w, i, arrived, dt),
+                Errand.Feed => pack.feast(mut w, i, arrived, dt),
+                _ => life.pass_time(mut w, g, h, i, m, arrived, dt),
+            }
+        },
+    }
+}
+
+// Time wears everything off: acts end, wits return and tempers cool.
+fn pass(mut a: Animal, dt: f32) {
+    a.clock += dt
+    a.since += dt
+    a.hold = max(0.0, a.hold - dt)
+    a.rest = max(0.0, a.rest - dt)
+    a.stun = max(0.0, a.stun - dt)
+    a.anger = max(0.0, a.anger - 0.5 * dt)
+    let heed = if a.mode != Mode.Calm {
+        1.0
+    } else if a.act == STAND || a.act == WATCH {
+        0.45
+    } else {
+        0.0
+    }
+    a.heed += (heed - a.heed) * min(1.0, 4.0 * dt)
+    if a.span > 0.0 && a.clock >= a.span {
+        keep(mut a, STAND)
+    }
+}
+
+fn drive(a: Animal) -> Drive {
+    Drive {
+        form: a.form,
+        at: a.p,
+        dir: a.dir,
+        turn: a.turn,
+        speed: a.speed,
+        scale: a.scale,
+        act: a.act,
+        clock: a.clock,
+        span: a.span,
+        look: a.look,
+        heed: a.heed,
+        fear: clamp(a.fright, 0.0, 1.0),
+        anger: a.anger,
+        vigor: a.health,
+        winded: a.winded,
+        blow: a.blow,
+        seed: a.seed,
+    }
+}
+
+/// Move every body to where its animal is, then let its feet be heard and its
+/// hide be struck. Posing costs more than everything the animal thinks, so
+/// one that is far off behind the player's back does it less often.
+pub fn animate(mut w: Wild, mut herd: Herd, g: Game, h: [f32], dt: f32) {
+    for i in 0usize..HEADS {
+        w.animals[i].lag += dt
+        let a = w.animals[i]
+        if a.form != 0 && a.lag < 0.06 && (a.p - g.eye).len() > 40.0 && !flesh.faced(w, a.p) {
+            continue
+        }
+        w.animals[i].lag = 0.0
+        advance(mut herd, i, drive(a), g, h, a.lag)
+        if a.form != 0 {
+            let form = a.form.to_usize()
+            aim_at(mut w, i, herd.rigs[i], herd.plans[form])
+            voice.footfalls(mut w, g, h, i, herd.rigs[i].fell, herd.rigs[i].feet)
+        }
+    }
+}
+
+/// An animal as the water feels it. Up to the belly only its legs part it.
+pub fn swimmer(w: Wild, herd: Herd, g: Game, h: [f32], i: usize) -> Swimmer {
+    let a = w.animals[i]
+    let chest = herd.rigs[i].bone[CHEST].p
+    let depth = level(g, h, chest) - ground(h, chest.x, chest.z)
+    let build = body(w, i)
+    let sunk = depth / (build.height * a.scale)
+    Swimmer {
+        at: chest.xz,
+        dir: a.dir,
+        speed: a.speed,
+        beam: if alive(a) && depth > 0.0 {
+            build.girth * a.scale * mix(0.4, 1.0, ramp(0.35, 0.6, sunk)) * ramp(0.0, 0.12, sunk)
+        } else {
+            0.0
+        },
+    }
+}
+
+fn aim_at(mut w: Wild, i: usize, r: Rig, p: Plan) {
+    for k in 0usize..TARGETS {
+        let z = p.zones[k]
+        w.targets[i * TARGETS + k] = Target {
+            a: place(r, p, z.bone, z.a),
+            b: place(r, p, z.bone, z.b),
+            radius: z.radius * r.scale,
+            vital: z.vital,
+            bone: r.bone[z.bone],
+            joint: p.joint[z.bone],
+        }
+    }
+}
+
+// No two coats are alike. Ash wolves are bleached, winter coats are long and
+// hackles stand up in anger.
+fn guise(a: Animal, g: Game, land: terrain.Land) -> Guise {
+    let shade = 0.9 + 0.2 * hash(a.seed)
+    let warmth = 0.05 * (hash(a.seed + 1u32) - 0.5)
+    let bleach = if a.form == WOLF && g.realm == 2 {
+        vec3(1.35, 1.3, 1.25)
+    } else {
+        vec3(1.0)
+    }
+    let cold = if g.realm == 0 && biome(a.p.xz + g.offset) == 2 {
+        0.18
+    } else {
+        0.0
+    }
+    Guise {
+        tint: bleach * vec3(shade + warmth, shade, shade - warmth),
+        shine: if !alive(a) {
+            0.0
+        } else if a.form == BOAR || a.form == BEAR {
+            0.5
+        } else {
+            1.0
+        },
+        wet: a.wet,
+        wound: a.wound,
+        spread: a.spread,
+        blood: a.blood,
+        loft: 1.0 + 0.4 * a.anger + cold - 0.25 * a.wet,
+        earth: if g.realm == 0 {
+            ground_color(a.p.xz + g.offset, a.p.y) * (1.0 - terrain.cover(land, a.p.xz))
+        } else {
+            vec3(0.0)
+        },
+    }
+}
+
+pub fn present(w: Wild, herd: Herd, g: Game, forward: vec3, mut bones: [f32], mut parts: [f32]) -> i32 {
+    let furred = reach(herd, g, forward)
+    let mut n = 0usize
+    for i in 0usize..HEADS {
+        n = draw(herd, i, guise(w.animals[i], g, w.land), g, forward, furred, n, mut bones, mut parts)
+    }
+    n.to_i32()
+}

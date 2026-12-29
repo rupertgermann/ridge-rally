@@ -1,0 +1,37 @@
+//! Where an animal can stand. Heights at or above 400 mean nowhere.
+
+use sandbox.{Game, ground, vault}
+
+use sandbox.volume.{natural, density, opening}
+
+// Keep the surface herd and the cave population alive at the same time.
+// A hind foot cannot gain altitude by switching to the roof of a passage.
+pub fn foothold(g: Game, h: [f32], burrows: bool, p: vec2) -> f32 {
+    if max(abs(p.x), abs(p.y)) >= 190.0 {
+        return 400.0
+    }
+    let y = ground(h, p.x, p.y)
+    if g.realm == 1 {
+        return if y > 0.38 && y < 5.3 && vault(p) - y > 2.4 {
+            y
+        } else {
+            400.0
+        }
+    }
+    if !burrows {
+        if y < 0.19 || density(g.cuts, h, vec3(p.x, y - 0.32, p.y)) > 0.0 {
+            return 400.0
+        }
+        return y
+    }
+    let i = (p.x + 192.0).trunc_i32().to_usize() + (p.y + 192.0).trunc_i32().to_usize() * 385usize
+    let span = natural(h, i)
+    if span.y < span.x + 2.1 || span.x > y - 3.0 {
+        return 400.0
+    }
+    let gap = opening(g.cuts, h, vec3(p.x, span.x + 0.91, p.y))
+    if abs(gap.x - span.x) > 1.05 || gap.y - gap.x < 1.0 || g.region_x == 0 && g.region_z == 0 && gap.x < 23.9 && (p - vec2(-137.0, -151.0)).len_sq() < 95.0 {
+        return 400.0
+    }
+    gap.x
+}

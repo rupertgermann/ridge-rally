@@ -1,0 +1,65 @@
+//! Timber wolf. Narrow in the chest and long in the leg, with the head carried
+//! just above the line of the back.
+
+use crate.{
+    Plan,
+    blank,
+    quadruped,
+    pair,
+    face,
+    tail,
+    zone,
+    PELVIS,
+    LOIN,
+    CHEST,
+    NECK,
+    NAPE,
+    POLL,
+    HEAD,
+    JAW,
+    BELLY,
+    THROAT,
+}
+
+/// Where the skull sits on the neck, and the right eye measured from there.
+pub const SKULL: vec3 = vec3(0.532, 0.838, 0.0)
+
+pub const EYE: vec3 = vec3(0.1316, 0.0214, 0.0396)
+
+/// Where that eye looks, and how far its inner corner dips.
+pub const GAZE: vec3 = vec3(0.76, 0.03, 0.65)
+
+pub const SLANT: f32 = 0.4
+
+pub fn wolf() -> Plan {
+    let mut p = blank()
+    quadruped(mut p)
+    p.joint[PELVIS] = vec3(-0.31, 0.685, 0.0)
+    p.joint[LOIN] = vec3(-0.13, 0.7, 0.0)
+    p.joint[CHEST] = vec3(0.06, 0.69, 0.0)
+    p.joint[NECK] = vec3(0.295, 0.665, 0.0)
+    p.joint[NAPE] = vec3(0.378, 0.716, 0.0)
+    p.joint[POLL] = vec3(0.455, 0.78, 0.0)
+    p.joint[HEAD] = SKULL
+    p.joint[JAW] = SKULL + vec3(0.078, -0.029, 0.0)
+    p.nose = SKULL + vec3(0.275, -0.029, 0.0)
+    face(mut p, SKULL + EYE, GAZE, SLANT, SKULL + vec3(0.04, 0.062, 0.046))
+    tail(mut p, vec3(-0.445, 0.69, 0.0), vec3(-0.04, -0.095, 0.0))
+    pair(mut p, true, [vec3(0.225, 0.745, 0.05), vec3(0.355, 0.575, 0.07), vec3(0.222, 0.428, 0.064), vec3(0.243, 0.185, 0.051), vec3(0.264, 0.06, 0.053)], vec3(0.298, 0.0, 0.055))
+    pair(mut p, false, [vec3(-0.27, 0.69, 0.045), vec3(-0.345, 0.635, 0.06), vec3(-0.238, 0.44, 0.09), vec3(-0.405, 0.222, 0.066), vec3(-0.386, 0.055, 0.066)], vec3(-0.356, 0.0, 0.067))
+    p.joint[BELLY] = vec3(-0.06, 0.52, 0.0)
+    p.joint[THROAT] = vec3(0.38, 0.63, 0.0)
+    p.walk = 1.35
+    p.trot = 3.6
+    p.gallop = 12.5
+    p.height = 0.8
+    p.reach = 0.6
+    p.tip = 0.05
+    p.girth = 0.14
+    zone(mut p, CHEST, vec3(0.02, 0.62, 0.0), vec3(0.27, 0.61, 0.0), 0.15, 1.7)
+    zone(mut p, LOIN, vec3(-0.22, 0.65, 0.0), vec3(-0.02, 0.63, 0.0), 0.125, 1.1)
+    zone(mut p, PELVIS, vec3(-0.41, 0.65, 0.0), vec3(-0.26, 0.655, 0.0), 0.12, 0.85)
+    zone(mut p, NECK, vec3(0.32, 0.68, 0.0), vec3(0.48, 0.81, 0.0), 0.12, 1.35)
+    zone(mut p, HEAD, SKULL + vec3(0.055, 0.005, 0.0), SKULL + vec3(0.254, -0.036, 0.0), 0.066, 1.9)
+    p
+}

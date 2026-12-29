@@ -1,0 +1,235 @@
+//! The sound page: how loud the whole game, its ambience and its animals are.
+
+use crate.paint.{rect, text, number, circle, line, WHITE, GOLD}
+
+use crate.panels.{Hud, AUDIO, PAUSE, MUTED, over, row, navigate}
+
+/// A level was moved and let go. Add 0 for the game, 1 for the ambience and 2
+/// for the animals.
+pub const LEVEL: i32 = 45
+
+const STEPS: f32 = 20.0
+
+/// The share of its loudness a level leaves. The ear hears even steps.
+pub fn share(cut: f32) -> f32 {
+    (1.0 - cut) * (1.0 - cut)
+}
+
+/// A level from a save, or none where it makes no sense.
+pub fn recall(cut: f32) -> f32 {
+    if cut > 0.0 && cut <= 1.0 {
+        cut
+    } else {
+        0.0
+    }
+}
+
+fn stop(level: f32) -> f32 {
+    1.0 - clamp(floor(level * STEPS + 0.5), 0.0, STEPS) / STEPS
+}
+
+// Low rows put the track beside the name, high ones underneath.
+fn track(x: f32, y: f32, w: f32, h: f32) -> vec3 {
+    if h < 50.0 {
+        vec3(x + 108.0, x + w - 64.0, y + h * 0.5)
+    } else {
+        vec3(x + 22.0, x + w - 22.0, y + h * 0.69)
+    }
+}
+
+// Gives true when the level moved.
+fn slider(mut p: Hud, mut q: [f32], keys: [f32], i: usize, x: f32, y: f32, w: f32, h: f32, title: str) -> bool {
+    let id = LEVEL + i.to_i32()
+    let old = p.cuts[i]
+    let t = track(x, y, w, h)
+    let grip = min(h * 0.5, 22.0)
+    let grabbed = p.pressed && over(p, t.x - 14.0, t.z - grip, t.y - t.x + 28.0, 2.0 * grip)
+    let on = row(mut p, mut q, id, i.to_i32() + 1, x, y, w, h)
+    if p.command == id {
+        p.command = 0
+    }
+    if grabbed {
+        p.held = id
+    }
+    if p.held == id {
+        p.cuts[i] = stop((p.x - t.x) / (t.y - t.x))
+        if keys[21] == 0.0 {
+            p.held = 0
+            p.command = id
+        }
+    } else if p.focus == i.to_i32() + 1 && (keys[165] > 0.0 || keys[167] > 0.0) {
+        p.cuts[i] = stop(1.0 - p.cuts[i] + if keys[167] > 0.0 {
+            0.1
+        } else {
+            -0.1
+        })
+        p.command = id
+    }
+    let level = 1.0 - p.cuts[i]
+    let silent = p.muted && i == 0usize
+    let ink = if on {
+        GOLD
+    } else {
+        WHITE
+    }
+    let line_y = if h < 50.0 {
+        t.z
+    } else {
+        y + h * 0.31
+    }
+    text(mut q, x + 14.0, line_y, 14.0, 600, -1, ink, title)
+    text(mut q, x + w - 14.0, line_y, 13.0, 600, 1, GOLD, "%")
+    number(mut q, x + w - 28.0, line_y, 13.0, 1, GOLD, floor(level * 100.0 + 0.5).trunc_i32(), 1usize)
+    let knob = mix(t.x, t.y, level)
+    line(mut q, t.x, t.z, t.y, t.z, 4.0, WHITE, 0.2)
+    if level > 0.0 {
+        line(mut q, t.x, t.z, knob, t.z, 4.0, GOLD, if silent {
+            0.3
+        } else {
+            1.0
+        })
+    }
+    circle(mut q, knob, t.z, if p.held == id {
+        9.0
+    } else {
+        7.0
+    }, 0.0, if silent {
+        MUTED
+    } else {
+        WHITE
+    }, 1.0)
+    p.cuts[i] != old
+}
+
+/// Draw the page below its title.
+pub fn levels(mut p: Hud, mut q: [f32], keys: [f32], x: f32, y: f32, w: f32, bottom: f32) {
+    navigate(mut p, keys, 5)
+    let step = (bottom - y - 91.0) / 3.0
+    let titles = ["Whole game", "Ambience", "Animals"]
+    for i in 0usize..3usize {
+        let moved = slider(mut p, mut q, keys, i, x, y + i.to_f32() * step, w, step - 5.0, titles[i])
+        // Whoever turns the game up wants to hear it.
+        if moved && i == 0usize {
+            p.muted = false
+        }
+    }
+    let on = row(mut p, mut q, AUDIO, 4, x, bottom - 91.0, w, 43.0)
+    text(mut q, x + 14.0, bottom - 69.5, 14.0, 600, -1, if on {
+        GOLD
+    } else {
+        WHITE
+    }, "Sound")
+    text(mut q, x + w - if p.touch {
+        14.0
+    } else {
+        52.0
+    }, bottom - 69.5, 13.0, 550, 1, GOLD, if p.muted {
+        "Off"
+    } else {
+        "On"
+    })
+    if !p.touch {
+        text(mut q, x + w - 14.0, bottom - 69.5, 12.0, 550, 1, MUTED, "M")
+    }
+    let back = row(mut p, mut q, PAUSE, 5, x, bottom - 43.0, w, 43.0)
+    text(mut q, p.w * 0.5, bottom - 21.5, 14.0, 650, 0, if back {
+        GOLD
+    } else {
+        WHITE
+    }, "Back")
+}
+
+fn blank() -> Hud {
+    Hud {
+        page: 0,
+        muted: false,
+        cuts: [0.0; 3],
+        held: 0,
+        hidden: false,
+        touch: false,
+        cursor: 0,
+        focus: 0,
+        command: 0,
+        pressed: false,
+        tip: 0,
+        quantity: 0,
+        extra: 0,
+        extra_quantity: 0,
+        section: 0,
+        alternate: false,
+        made: 0,
+        bulk: false,
+        duration: 0.0,
+        joystick: vec2(0.0),
+        stoop: false,
+        w: 1000.0,
+        h: 800.0,
+        x: 0.0,
+        y: 0.0,
+        hovered: 0,
+        dwell: 0.0,
+    }
+}
+
+fn near(a: f32, b: f32) -> bool {
+    abs(a - b) < 0.001
+}
+
+// One frame of a slider 344 wide at the origin. Its track runs from 22 to 322.
+fn hold(mut p: Hud, x: f32, y: f32, pressed: bool, down: bool) -> bool {
+    let mut q = [0.0; 512]
+    let mut keys = [0.0; 256]
+    keys[21] = if down {
+        1.0
+    } else {
+        0.0
+    }
+    p.x = x
+    p.y = y
+    p.pressed = pressed
+    p.command = 0
+    slider(mut p, mut q, keys, 1usize, 0.0, 0.0, 344.0, 80.0, "Ambience")
+}
+
+test "a slider follows the pointer until it is let go" {
+    let mut p = blank()
+    assert hold(mut p, 172.0, 55.0, true, true)
+    assert near(p.cuts[1], 0.5) && p.command == 0
+    // The hand may leave the row on the way.
+    assert hold(mut p, 900.0, 700.0, false, true) && p.cuts[1] == 0.0
+    assert hold(mut p, 82.0, 700.0, false, true) && near(p.cuts[1], 0.8)
+    let _ = hold(mut p, 82.0, 700.0, false, false)
+    assert p.command == LEVEL + 1 && p.held == 0
+    assert !hold(mut p, 300.0, 55.0, false, false) && near(p.cuts[1], 0.8)
+}
+
+test "a press on the name of a level changes nothing" {
+    let mut p = blank()
+    assert !hold(mut p, 30.0, 20.0, true, true)
+    assert p.held == 0 && p.command == 0
+}
+
+test "arrows move the level in focus by a tenth and stop at both ends" {
+    let mut p = blank()
+    let mut q = [0.0; 4096]
+    let mut keys = [0.0; 256]
+    p.focus = 2
+    keys[165] = 1.0
+    for _ in 0..3 {
+        assert slider(mut p, mut q, keys, 1usize, 0.0, 0.0, 344.0, 80.0, "Ambience")
+    }
+    assert near(p.cuts[1], 0.3)
+    for _ in 0..9 {
+        let _ = slider(mut p, mut q, keys, 1usize, 0.0, 0.0, 344.0, 80.0, "Ambience")
+    }
+    assert p.cuts[1] == 1.0 && share(p.cuts[1]) == 0.0
+    assert !slider(mut p, mut q, keys, 0usize, 0.0, 0.0, 344.0, 80.0, "Whole game")
+}
+
+test "a level that makes no sense is heard in full" {
+    let nothing = 0.0
+    assert recall(0.4) == 0.4
+    assert recall(-1.0) == 0.0 && recall(3.0) == 0.0
+    assert recall(nothing / nothing) == 0.0
+    assert share(recall(0.0)) == 1.0
+}

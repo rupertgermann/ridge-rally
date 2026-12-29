@@ -1,0 +1,411 @@
+//! Getting from here to there. An animal only ever moves along its heading,
+//! turns no tighter than its grip allows and slows before it has to.
+
+use anatomy.{SPIDER}
+
+use motion.{STAND, GRAZE, DRINK, REST, SLEEP, WATCH, CALL, SCRATCH, SHAKE, ROOT, REAR, FEED, SWIM}
+
+use sandbox.{Game, Input, ground}
+
+use crate.wildlife.being.{Animal, Build, Wild, alive, body, heft, keep}
+
+use crate.wildlife.compass.{unit, spun, bend}
+
+use crate.wildlife.species.{temper}
+
+use crate.wildlife.terrain.{Land, Tread, NOWHERE, footing, clearway, route}
+
+// Ways around an obstacle, nearest to the line first.
+const DETOURS: [f32; 13] = [0.0, 0.32, -0.32, 0.65, -0.65, 1.0, -1.0, 1.45, -1.45, 2.1, -2.1, 2.8, -2.8]
+
+pub fn tread(a: Animal) -> Tread {
+    let t = temper(a.form)
+    let wade = t.wade * a.scale
+    Tread { burrows: a.form == SPIDER, climb: t.climb, wade, swims: a.swims || a.p.y < 0.02 - wade }
+}
+
+/// How much water a body needs under it before it floats and has to swim.
+pub fn draught(a: Animal, p: Build) -> f32 {
+    0.72 * p.height * a.scale
+}
+
+pub fn top_speed(a: Animal, p: Build) -> f32 {
+    p.gallop * (0.45 + 0.55 * a.health) * (1.0 - 0.45 * a.winded)
+}
+
+// How much a direction leads into the others, from 0 to about 1.
+fn crowded(w: Wild, i: usize, dir: vec2) -> f32 {
+    let a = w.animals[i]
+    let mut press = 0.0
+    for j in 0usize..w.animals.len() {
+        let b = w.animals[j]
+        let gap = b.p.xz - a.p.xz
+        let clear = (temper(a.form).space + temper(b.form).space) * 0.5
+        let far = gap.len()
+        if j == i || !alive(b) || far > clear * 1.7 || a.mark == j.to_i32() {
+            continue
+        }
+        press = max(press, (1.0 - far / (clear * 1.7)) * max(0.0, dot(gap, dir) / max(far, 0.01)))
+    }
+    press
+}
+
+// Look along the line to the next corner and pick the free direction closest
+// to it. Sticking with the last choice keeps an animal from dithering.
+fn glance(mut w: Wild, g: Game, h: [f32], i: usize, wish: vec2, far: f32) {
+    let a = w.animals[i]
+    let p = body(w, i)
+    let front = p.reach * a.scale
+    let ahead = min(front + 0.9 + a.speed * 0.6, front + far)
+    let t = tread(a)
+    let mut best = 100.0
+    let mut veer = 0.0
+    let mut room = 0.0
+    for k in 0usize..DETOURS.len() {
+        let dir = spun(wish, DETOURS[k])
+        let free = clearway(w.land, g, h, t, a.p, dir, ahead)
+        let press = crowded(w, i, dir)
+        let cost = 0.5 * abs(DETOURS[k]) + 3.2 * (1.0 - free / ahead) + 1.1 * press + 0.2 * abs(DETOURS[k] - a.veer)
+        if cost < best {
+            best = cost
+            veer = DETOURS[k]
+            room = free - front
+        }
+        if k == 0usize && free >= ahead && press < 0.1 {
+            break
+        }
+    }
+    w.animals[i].veer = veer
+    w.animals[i].room = if room + front >= ahead {
+        ahead + 4.0
+    } else {
+        max(0.0, room)
+    }
+    w.animals[i].glance = 0.09 + 0.05 * (i % 4usize).to_f32()
+}
+
+// The fastest pace that still makes the next turn, stops in time and suits
+// the ground, the wounds and the breath.
+fn afford(a: Animal, p: Build, angle: f32, far: f32, depth: f32, rise: f32) -> f32 {
+    let t = temper(a.form)
+    let brake = t.accel * 1.3
+    let mut v = min(a.pace, top_speed(a, p))
+    if abs(angle) > 0.35 {
+        let tight = max(0.3, min(abs(angle), 1.5708).sin())
+        v = min(v, sqrt(t.grip * clamp(far, 0.6, 9.0) / (2.4 * tight)))
+        if abs(angle) > 1.9 {
+            v = min(v, p.walk)
+        }
+    }
+    if a.via == a.goal {
+        v = min(v, sqrt(2.0 * brake * max(0.0, far - a.near) + 0.02))
+    }
+    v = min(v, sqrt(2.0 * brake * a.room))
+    if depth > draught(a, p) {
+        return min(v, 0.8 + 0.45 * p.walk)
+    }
+    v * (1.0 - 0.55 * min(1.0, depth / draught(a, p))) * (1.0 - 0.35 * clamp(rise, 0.0, 1.0))
+}
+
+fn approach(value: f32, goal: f32, step: f32) -> f32 {
+    value + clamp(goal - value, -step, step)
+}
+
+// Move a body over the ground or through the water, unless it cannot stand
+// there or the ground breaks off in between.
+fn shift(mut a: Animal, land: Land, g: Game, h: [f32], way: vec2, afloat: f32) -> bool {
+    let next = a.p.xz + way
+    let y = footing(land, g, h, a.form == SPIDER, next)
+    if y == NOWHERE || abs(max(y, afloat) - a.p.y) >= 0.05 + 3.0 * way.len() {
+        return false
+    }
+    a.p = vec3(next.x, max(y, afloat), next.y)
+    true
+}
+
+// Take the step, or what is left of it where a corner only brushes the body.
+fn step(mut a: Animal, land: Land, g: Game, h: [f32], afloat: f32, dt: f32) {
+    let whole = (a.dir * a.speed + a.push) * dt
+    if shift(mut a, land, g, h, whole, afloat) || shift(mut a, land, g, h, vec2(whole.x, 0.0), afloat) || shift(mut a, land, g, h, vec2(0.0, whole.y), afloat) {
+        return
+    }
+    a.speed = 0.0
+    a.push = vec2(0.0)
+    a.glance = 0.0
+    // The ground itself may have gone from under its feet.
+    let y = footing(land, g, h, a.form == SPIDER, a.p.xz)
+    if y != NOWHERE {
+        a.p.y = approach(a.p.y, max(y, afloat), 6.0 * dt)
+    }
+}
+
+/// One step along the way. Returns whether the animal has arrived.
+pub fn travel(mut w: Wild, g: Game, h: [f32], i: usize, dt: f32) -> bool {
+    let p = body(w, i)
+    let t = temper(w.animals[i].form)
+    let going = w.animals[i].pace > 0.0
+    let gap = w.animals[i].via - w.animals[i].p.xz
+    let far = gap.len()
+    // Who runs through a spot only has to come near it, and close enough will
+    // do when something stands there.
+    let close = if w.animals[i].near > 0.0 {
+        w.animals[i].near
+    } else {
+        0.35
+    } + if w.animals[i].stall > 0.8 {
+        2.0
+    } else {
+        0.0
+    }
+    let arrived = going && w.animals[i].via == w.animals[i].goal && far <= close
+    let moving = going && !arrived && !w.animals[i].lost && w.animals[i].hold <= 0.0
+    let mut wish = w.animals[i].face
+    if moving {
+        let line = unit(gap, w.animals[i].dir)
+        w.animals[i].glance -= dt
+        if w.animals[i].glance <= 0.0 {
+            glance(mut w, g, h, i, line, far)
+        }
+        wish = spun(line, w.animals[i].veer)
+        if w.animals[i].via != w.animals[i].goal && far < 2.4 {
+            w.animals[i].plan = true
+        }
+    }
+    let mut a = w.animals[i]
+    let angle = if wish == vec2(0.0) {
+        0.0
+    } else {
+        bend(a.dir, wish)
+    }
+    let limit = min(t.spin, t.grip / max(a.speed, 0.6)) * if moving {
+        1.0
+    } else {
+        0.6
+    }
+    a.turn = approach(a.turn, clamp(angle * 4.0, -limit, limit), limit * 7.0 * dt)
+    a.dir = unit(spun(a.dir, a.turn * dt), a.dir)
+    let burrows = a.form == SPIDER
+    let floor = if burrows {
+        0.0
+    } else {
+        ground(h, a.p.x, a.p.z)
+    }
+    let rise = if burrows {
+        0.0
+    } else {
+        ground(h, a.p.x + a.dir.x, a.p.z + a.dir.y) - floor
+    }
+    let v = if moving {
+        afford(a, p, angle, far, max(0.0, -floor), rise)
+    } else {
+        0.0
+    }
+    let gain = if v > a.speed {
+        t.accel
+    } else {
+        t.accel * 1.6
+    }
+    a.speed = approach(a.speed, v, gain * dt)
+    a.push = a.push * max(0.0, 1.0 - 8.3 * dt)
+    let afloat = -draught(a, p)
+    step(mut a, w.land, g, h, afloat, dt)
+    a.stall = if moving && a.speed < 0.12 {
+        a.stall + dt
+    } else {
+        max(0.0, a.stall - 2.0 * dt)
+    }
+    // Think again when nothing moves, and give up when that does not help.
+    if a.stall > 1.6 && a.stall - dt <= 1.6 {
+        a.plan = true
+        a.swims = false
+    } else if a.stall > 4.0 {
+        a.lost = true
+        a.stall = 0.0
+    }
+    if alive(a) {
+        carry(mut a, floor < afloat - 0.02)
+    }
+    w.animals[i] = a
+    arrived
+}
+
+// The room that a body takes up: a line on the map with a radius, how high it
+// reaches and how hard it is to push aside. What lies stays where it is, unless
+// it drifts on the water.
+@copy
+struct Bulk {
+    p: vec3,
+    half: vec2,
+    radius: f32,
+    top: f32,
+    heft: f32,
+    lies: bool,
+    drifts: bool,
+}
+
+const PERSON: Bulk = Bulk {
+    p: vec3(0.0),
+    half: vec2(0.0),
+    radius: 0.34,
+    top: 1.68,
+    heft: 1.9,
+    lies: false,
+    drifts: false,
+}
+
+fn bulk(w: Wild, i: usize) -> Bulk {
+    let a = w.animals[i]
+    let p = body(w, i)
+    let radius = p.girth * a.scale
+    let stretched = !alive(a) || a.act == REST || a.act == SLEEP
+    // A carcass on the water comes up and drifts.
+    let drifts = stretched && a.p.y < 0.02 - draught(a, p)
+    Bulk {
+        p: if drifts {
+            vec3(a.p.x, -radius, a.p.z)
+        } else {
+            a.p
+        },
+        half: a.dir * (p.reach * a.scale - radius),
+        radius,
+        top: if stretched {
+            2.0 * radius
+        } else {
+            p.height * a.scale
+        },
+        heft: heft(w, i),
+        lies: stretched && !drifts,
+        drifts,
+    }
+}
+
+// The shortest way that takes `a` out of `b`.
+fn overlap(a: Bulk, b: Bulk) -> vec2 {
+    let gap = a.p.xz - b.p.xz
+    let room = a.radius + b.radius
+    if gap.len() >= room + a.half.len() + b.half.len() || a.p.y > b.p.y + b.top || b.p.y > a.p.y + a.top {
+        return vec2(0.0)
+    }
+    // The closest points of two lines, found by turns.
+    let along = |line: vec2, v: vec2| line * clamp(dot(line, v) / max(0.0001, line.len_sq()), -1.0, 1.0)
+    let mut on_a = vec2(0.0)
+    let mut on_b = vec2(0.0)
+    for k in 0..4 {
+        on_b = along(b.half, gap + on_a)
+        on_a = along(a.half, on_b - gap)
+    }
+    let apart = gap + on_a - on_b
+    let far = apart.len()
+    if far >= room {
+        return vec2(0.0)
+    }
+    unit(apart, unit(gap, vec2(1.0, 0.0))) * (room - far)
+}
+
+/// Whether an animal is so close to one of the others that it should look for
+/// a better place before it settles down.
+pub fn cramped(w: Wild, i: usize) -> bool {
+    let own = bulk(w, i)
+    let a = Bulk { radius: own.radius + 0.12, ..own }
+    for j in 0usize..i {
+        if alive(w.animals[j]) && overlap(a, bulk(w, j)) != vec2(0.0) {
+            return true
+        }
+    }
+    false
+}
+
+fn give(mut w: Wild, g: Game, h: [f32], i: usize, way: vec2) {
+    if way != vec2(0.0) {
+        let mut a = w.animals[i]
+        let afloat = -draught(a, body(w, i))
+        let _ = shift(mut a, w.land, g, h, way, afloat)
+        w.animals[i] = a
+    }
+}
+
+// How fast a swimmer could push along something that weighs nothing.
+const TOWING: f32 = 2.0
+
+/// Bodies that ran into each other make room, the lighter one more than the
+/// heavier. The player learns how far to give way.
+pub fn part(mut w: Wild, g: Game, h: [f32], mut input: Input, dt: f32) {
+    let you = Bulk { p: w.you.feet, top: w.you.eye.y - w.you.feet.y, ..PERSON }
+    input.shove = vec2(0.0)
+    input.yields = 0.0
+    for i in 0usize..w.animals.len() {
+        if w.animals[i].form == 0 {
+            continue
+        }
+        for j in i + 1usize..w.animals.len() {
+            let a = bulk(w, i)
+            let b = bulk(w, j)
+            if w.animals[j].form == 0 || a.lies && b.lies {
+                continue
+            }
+            let way = overlap(a, b)
+            let share = if a.lies {
+                0.0
+            } else if b.lies {
+                1.0
+            } else {
+                b.heft / (a.heft + b.heft)
+            }
+            give(mut w, g, h, i, way * share)
+            give(mut w, g, h, j, way * (share - 1.0))
+        }
+        // People step over what does not reach their knees.
+        let a = bulk(w, i)
+        if a.top < 0.35 && !a.drifts {
+            continue
+        }
+        // The last bit eases out, or somebody who leans on it would tremble.
+        let deep = overlap(you, a)
+        let way = deep * max(0.2, 1.0 - 0.05 / max(deep.len(), 0.05))
+        let mut share = if a.lies {
+            1.0
+        } else {
+            a.heft / (a.heft + you.heft)
+        }
+        if a.drifts && way != vec2(0.0) {
+            // A swimmer pushes a carcass along at an even speed.
+            input.yields = TOWING * (1.0 - share)
+            share = max(0.0, 1.0 - input.yields * dt / way.len())
+        }
+        input.shove += way * share
+        give(mut w, g, h, i, way * (share - 1.0))
+    }
+}
+
+// Some things can only be done standing still, and swimming leaves no choice.
+fn carry(mut a: Animal, afloat: bool) {
+    if afloat {
+        keep(mut a, SWIM)
+        return
+    }
+    match a.act {
+        SWIM => keep(mut a, STAND),
+        GRAZE | DRINK | REST | SLEEP | WATCH | CALL | SCRATCH | SHAKE | ROOT | REAR | FEED => if a.pace > 0.0 && a.speed > 0.35 {
+            keep(mut a, STAND)
+        },
+        _ => {},
+    }
+}
+
+/// Work out a route for one animal that wants one.
+pub fn navigate(mut w: Wild, g: Game, h: [f32]) {
+    for k in 0usize..w.animals.len() {
+        w.router = (w.router + 1usize) % w.animals.len()
+        let a = w.animals[w.router]
+        if !a.plan || !alive(a) {
+            continue
+        }
+        let leg = route(mut w.land, g, h, tread(Animal { swims: false, ..a }), a.p, a.goal)
+        w.animals[w.router].plan = false
+        w.animals[w.router].glance = 0.0
+        w.animals[w.router].lost = !leg.found
+        w.animals[w.router].via = leg.at
+        w.animals[w.router].swims = leg.swims
+        return
+    }
+}

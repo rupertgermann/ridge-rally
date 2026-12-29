@@ -1,0 +1,1850 @@
+//! The small lives around the player. Songbirds feed and scatter, ravens keep
+//! watch, ducks work the lake, fish rise and shoal, and insects change shifts
+//! at dusk. All of it is stepped from its own state and a private sequence of
+//! numbers, so the same visit always unfolds the same way.
+
+use crate.bird.{Pose, FINCH, THRUSH, RAVEN, DUCK, GOOSE, EAGLE, stance, draw, spin}
+
+use crate.critter.{Axes, Swimming, Flying, facing, fish, butterfly, dragonfly, firefly}
+
+use crate.mesh.{Mesh, vertex, face, tip, deciduous}
+
+use crate.sound.{Sound, emit}
+
+use crate.valley.{hash, field, ramp}
+
+use crate.wake.{Swimmer}
+
+use crate.weather.{Climate, wave}
+
+use crate.water.{apparent, mote}
+
+use sandbox.{Game, Tree, EYE, biome, ground, foot, height, swell}
+
+use cues.{
+    WINGS,
+    SPLASH,
+    GEESE,
+    SKEIN,
+    SKEIN_X,
+    SKEIN_Y,
+    SKEIN_Z,
+    EAGLE as SCREAM,
+    MALLARD as QUACK,
+    RAVEN as CROAK,
+}
+
+/// Seconds that the splash of a raindrop lasts, and the beads in it.
+const BURST: f32 = 0.31
+
+const BEADS: usize = 8usize
+
+const AWAY: i32 = 0
+
+const PERCHED: i32 = 1
+
+const FEEDING: i32 = 2
+
+const FLYING: i32 = 3
+
+const AFLOAT: i32 = 4
+
+// What a grounded or floating bird is busy with.
+const LOOK: i32 = 0
+
+const PECK: i32 = 1
+
+const HOP: i32 = 2
+
+const STROLL: i32 = 3
+
+const UPEND: i32 = 4
+
+const PREEN: i32 = 5
+
+const STRETCH: i32 = 6
+
+@copy
+struct Bird {
+    kind: i32,
+    coat: i32,
+    flock: usize,
+    mode: i32,
+    p: vec3,
+    v: vec3,
+    yaw: f32,
+    pitch: f32,
+    bank: f32,
+    goal: vec3,
+    /// What the bird does once it reaches the goal.
+    then: i32,
+    /// Seconds left to circle before looking for a place to land.
+    tour: f32,
+    act: i32,
+    clock: f32,
+    span: f32,
+    from: vec3,
+    /// Counts down after a neighbour takes fright.
+    fright: f32,
+    beat: f32,
+    power: f32,
+    open: f32,
+    gaze: vec2,
+    aim: vec2,
+    /// Seconds until it calls, or 0 while it has nothing to say.
+    call: f32,
+    phase: f32,
+}
+
+@copy
+struct Fish {
+    p: vec3,
+    v: vec3,
+    yaw: f32,
+    beat: f32,
+    alarm: f32,
+}
+
+@copy
+struct Insect {
+    kind: i32,
+    home: vec3,
+    p: vec3,
+    v: vec3,
+    goal: vec3,
+    clock: f32,
+    beat: f32,
+    /// Grows in and out of view. 0 is absent.
+    alive: f32,
+    tone: f32,
+    glow: f32,
+}
+
+const BUTTERFLY: i32 = 1
+
+const DRAGONFLY: i32 = 2
+
+const MOTH: i32 = 3
+
+const FIREFLY: i32 = 4
+
+const FLOCKS: usize = 4
+
+/// The flocks of ravens and of ducks. Songbirds sing in the chorus.
+const TALKERS: usize = 2
+
+const MINNOWS: usize = 9
+
+/// Ducks on the lake, the last of the birds.
+pub const DUCKS: usize = 5
+
+pub struct Life {
+    birds: [Bird; 17],
+    anchors: [vec2; 4],
+    /// Seconds until the ravens and the ducks next have words.
+    talk: [f32; 2],
+    fish: [Fish; 21],
+    shoals: [vec3; 3],
+    courses: [vec3; 3],
+    insects: [Insect; 20],
+    /// Rings on the lake as x, z, birth and strength.
+    rings: [vec4; 8],
+    ring: usize,
+    drops: [vec4; 72],
+    leap: vec4,
+    leap_yaw: f32,
+    rise: f32,
+    search: f32,
+    key: u32,
+    clock: f32,
+    aerie: vec2,
+    flyway: f32,
+    /// How far the geese and the eagle have drawn off, from 0 to 1.
+    absence: f32,
+    scream: f32,
+    honk: f32,
+}
+
+fn roll(mut l: Life) -> f32 {
+    l.key = l.key.wrapping_add(1u32)
+    hash(l.key.wrapping_mul(2654435769u32))
+}
+
+fn between(mut l: Life, low: f32, high: f32) -> f32 {
+    low + (high - low) * roll(mut l)
+}
+
+fn around(mut l: Life, near: f32, far: f32) -> vec2 {
+    let a = 6.2831853 * roll(mut l)
+    let r = sqrt(mix(near * near, far * far, roll(mut l)))
+    vec2(a.cos(), a.sin()) * r
+}
+
+fn turn(angle: f32) -> f32 {
+    angle - 6.2831853 * (angle * 0.15915494 + 0.5).floor()
+}
+
+fn bearing(d: vec2) -> f32 {
+    atan2(d.x, -d.y)
+}
+
+fn heading(yaw: f32) -> vec2 {
+    let turn = spin(yaw)
+    vec2(turn.y, -turn.x)
+}
+
+// Arrive exactly. The sine of a leftover millionth of a radian takes the
+// slowest path through the maths library.
+fn toward(value: f32, target: f32, rate: f32, dt: f32) -> f32 {
+    let rest = (value - target) * exp(-rate * dt)
+    if abs(rest) < 0.0005 {
+        target
+    } else {
+        target + rest
+    }
+}
+
+fn inside(p: vec2) -> bool {
+    max(abs(p.x), abs(p.y)) < 186.0
+}
+
+/// Clear the neighbourhood after a journey. The first steps repopulate it.
+pub fn reset(mut l: Life, g: Game, h: [f32]) {
+    l.key = (g.region_x.wrapping_mul(7919).wrapping_add(g.region_z.wrapping_mul(104729)) & 1048575).to_u32() + 11u32
+    for i in 0usize..l.birds.len() {
+        let kind = if i < 5usize {
+            FINCH
+        } else if i < 9usize {
+            THRUSH
+        } else if i < 12usize {
+            RAVEN
+        } else {
+            DUCK
+        }
+        l.birds[i].kind = kind
+        l.birds[i].mode = AWAY
+        l.birds[i].flock = if i < 5usize {
+            0usize
+        } else if i < 9usize {
+            1usize
+        } else if i < 12usize {
+            2usize
+        } else {
+            3usize
+        }
+        l.birds[i].call = 0.0
+        l.birds[i].phase = roll(mut l) * 6.2831853
+        l.birds[i].coat = if kind == DUCK {
+            (i % 2usize).to_i32()
+        } else {
+            0
+        }
+    }
+    for i in 0usize..FLOCKS {
+        l.anchors[i] = vec2(9000.0)
+    }
+    for i in 0usize..TALKERS {
+        l.talk[i] = between(mut l, 5.0, 60.0)
+    }
+    for i in 0usize..l.shoals.len() {
+        l.shoals[i] = vec3(9000.0, 0.0, 9000.0)
+    }
+    for i in 0usize..l.insects.len() {
+        l.insects[i].kind = 0
+        l.insects[i].alive = 0.0
+    }
+    for i in 0usize..l.rings.len() {
+        l.rings[i] = vec4(0.0)
+    }
+    for i in 0usize..l.drops.len() {
+        l.drops[i] = vec4(0.0, 0.0, 0.0, -9.0)
+    }
+    l.leap.w = -1.0
+    l.rise = 2.0
+    l.search = 0.0
+    l.absence = 0.0
+    l.scream = 21.0
+    l.honk = 3.0
+    l.aerie = g.eye.xz
+    l.flyway = 18.0
+    for i in 0usize..24usize {
+        let p = flyover(i.to_f32() * 0.2617994)
+        if inside(p) {
+            l.flyway = max(l.flyway, ground(h, p.x, p.y) + 9.0)
+        }
+    }
+}
+
+fn flyover(a: f32) -> vec2 {
+    let turn = spin(a)
+    vec2(38.0 * turn.x - 25.0, 49.0 * turn.y - 78.0)
+}
+
+fn ripple(mut l: Life, at: vec2, time: f32, strength: f32) {
+    l.rings[l.ring] = vec4(at, time, strength)
+    l.ring = (l.ring + 1usize) % l.rings.len()
+}
+
+// Open, fairly level ground without a wall or a trunk in the way.
+fn meadow(g: Game, h: [f32], trees: [Tree], p: vec2) -> bool {
+    if !inside(p) {
+        return false
+    }
+    let y = ground(h, p.x, p.y)
+    if y < 0.22 || abs(ground(h, p.x + 0.4, p.y) - y) > 0.21 || abs(ground(h, p.x, p.y + 0.4) - y) > 0.21 {
+        return false
+    }
+    for i in 0usize..g.count.to_usize() {
+        let b = g.blocks[i]
+        if abs(b.x.to_f32() + 0.5 - p.x) < 0.9 && abs(b.z.to_f32() + 0.5 - p.y) < 0.9 {
+            return false
+        }
+    }
+    for i in 0usize..trees.len() {
+        let t = trees[i]
+        if !t.cut && abs(t.x - p.x) < 0.7 && abs(t.z - p.y) < 0.7 {
+            return false
+        }
+    }
+    true
+}
+
+// A post, a rail or the leader of a tree. In foul weather and at night the
+// birds sit close to the trunk under the boughs instead.
+fn perch(mut l: Life, g: Game, h: [f32], trees: [Tree], near: vec2, hide: bool) -> vec4 {
+    if g.count > 0 && !hide {
+        for i in 0usize..5usize {
+            let b = g.blocks[(roll(mut l) * (g.count.to_f32() - 0.5)).trunc_i32().to_usize()]
+            let p = vec2(b.x.to_f32() + 0.5, b.z.to_f32() + 0.5)
+            if (p - near).len() > 26.0 || (p - g.eye.xz).len() < 9.0 || b.kind == 8 {
+                continue
+            }
+            let mut free = true
+            for j in 0usize..g.count.to_usize() {
+                let c = g.blocks[j]
+                free = free && !(c.x == b.x && c.z == b.z && c.y > b.y)
+            }
+            if free {
+                return vec4(p.x, foot(g, h, b) + height(b), p.y, 1.0)
+            }
+        }
+    }
+    let start = (roll(mut l) * trees.len().to_f32() * 0.999).trunc_i32().to_usize()
+    for i in 0usize..trees.len() {
+        let j = (start + i * 7usize) % trees.len()
+        let t = trees[j]
+        let p = vec2(t.x, t.z)
+        if t.cut || !inside(p) || (p - near).len() > 27.0 || (p - g.eye.xz).len() < 10.0 {
+            continue
+        }
+        let base = vec3(t.x, ground(h, t.x, t.z), t.z)
+        let seed = j.to_u32() * 2311u32
+        if hide {
+            let a = 6.2831853 * roll(mut l)
+            let level = t.height * between(mut l, 0.42, 0.66)
+            return vec4(base + vec3(a.cos() * 0.34, level, a.sin() * 0.34), 1.0)
+        }
+        let crown = if deciduous(base, seed, g.offset) {
+            vec3(0.0, t.height * 0.93, 0.0)
+        } else {
+            tip(t.height, seed)
+        }
+        return vec4(base + crown, 1.0)
+    }
+    vec4(0.0)
+}
+
+fn forage(mut l: Life, g: Game, h: [f32], trees: [Tree], near: vec2, clear: f32) -> vec4 {
+    for i in 0usize..9usize {
+        let p = near + around(mut l, 0.4, 6.0)
+        if (p - g.eye.xz).len() > clear && meadow(g, h, trees, p) {
+            return vec4(p.x, ground(h, p.x, p.y), p.y, 1.0)
+        }
+    }
+    vec4(0.0)
+}
+
+fn open_water(h: [f32], p: vec2, depth: f32) -> bool {
+    inside(p) && ground(h, p.x, p.y) < -depth && ground(h, p.x + 1.6, p.y) < -depth * 0.6 && ground(h, p.x - 1.6, p.y) < -depth * 0.6 && ground(h, p.x, p.y + 1.6) < -depth * 0.6 && ground(h, p.x, p.y - 1.6) < -depth * 0.6
+}
+
+fn water(mut l: Life, h: [f32], near: vec2, close: f32, far: f32, depth: f32) -> vec4 {
+    for i in 0usize..14usize {
+        let p = near + around(mut l, close, far)
+        if open_water(h, p, depth) {
+            return vec4(p.x, 0.0, p.y, 1.0)
+        }
+    }
+    vec4(0.0)
+}
+
+// How near the player may come before this bird gives way. A quiet approach
+// gets much closer than a run, and a blow of the pick clears the meadow.
+fn nerve(kind: i32, above: f32, noise: f32) -> f32 {
+    let shy = match kind {
+        RAVEN => 25.0,
+        DUCK => 9.0,
+        _ => 16.0,
+    }
+    let calm = if kind == DUCK {
+        2.6
+    } else {
+        3.1
+    }
+    (calm + shy * noise) * if above > 5.0 {
+        0.45
+    } else {
+        1.0
+    }
+}
+
+fn settle(mut l: Life, mut b: Bird) {
+    b.p = b.goal
+    b.v = vec3(0.0)
+    b.mode = b.then
+    b.act = LOOK
+    b.clock = 0.0
+    b.span = between(mut l, 0.5, 1.7)
+}
+
+fn take_off(mut l: Life, mut b: Bird, g: Game, mut s: Sound, tour: f32) {
+    let away = b.p.xz - g.eye.xz
+    let d = away * (1.0 / max(0.5, away.len())) + around(mut l, 0.0, 0.7)
+    let push = match b.kind {
+        FINCH => vec2(2.6, 3.0),
+        THRUSH => vec2(3.0, 2.9),
+        RAVEN => vec2(2.4, 2.2),
+        _ => vec2(4.6, 2.4),
+    }
+    b.v = vec3(d.x * push.x, push.y, d.y * push.x)
+    b.yaw = bearing(d)
+    b.mode = FLYING
+    b.tour = tour
+    b.power = 1.0
+    b.fright = 0.0
+    b.beat = 0.6
+    b.goal = b.p + vec3(d.x, 0.0, d.y) * 9.0 + vec3(0.0, 6.0, 0.0)
+    let size = match b.kind {
+        FINCH => 0.18,
+        THRUSH => 0.3,
+        RAVEN => 1.0,
+        _ => 0.85,
+    }
+    emit(mut s, WINGS, -1, b.p, 0.75 + 0.4 * size, size, 0.0)
+}
+
+// Choose where to come down. Ducks need water and the others a perch or a
+// patch of ground, at a distance they are comfortable with.
+fn choose(mut l: Life, mut b: Bird, g: Game, h: [f32], trees: [Tree], hide: bool) -> bool {
+    let near = l.anchors[b.flock]
+    if b.kind == DUCK {
+        let spot = water(mut l, h, near, 0.0, 9.0, 0.6)
+        b.goal = vec3(spot.x, 0.03, spot.z)
+        b.then = AFLOAT
+        return spot.w > 0.0
+    }
+    let stand = vec3(0.0, stance(b.kind), 0.0)
+    let height = if b.kind == RAVEN {
+        0.62
+    } else {
+        0.3
+    }
+    if !hide && roll(mut l) > height {
+        let spot = forage(mut l, g, h, trees, near, nerve(b.kind, 0.0, g.noise) + 3.5)
+        if spot.w > 0.0 {
+            b.goal = spot.xyz + stand
+            b.then = FEEDING
+            return true
+        }
+    }
+    let spot = perch(mut l, g, h, trees, near, hide)
+    b.goal = spot.xyz + stand
+    b.then = PERCHED
+    spot.w > 0.0
+}
+
+fn cruise(kind: i32) -> f32 {
+    match kind {
+        FINCH => 8.2,
+        THRUSH => 9.0,
+        RAVEN => 9.6,
+        _ => 13.5,
+    }
+}
+
+fn rhythm(kind: i32) -> f32 {
+    match kind {
+        FINCH => 68.0,
+        THRUSH => 58.0,
+        RAVEN => 25.0,
+        DUCK => 46.0,
+        GOOSE => 22.5,
+        _ => 15.0,
+    }
+}
+
+fn fly(mut l: Life, mut b: Bird, g: Game, h: [f32], trees: [Tree], mut s: Sound, time: f32, hide: bool, dt: f32) {
+    let delta = b.goal - b.p
+    let flat = delta.xz.len()
+    let speed = cruise(b.kind)
+    b.tour -= dt
+    if b.tour > 0.0 {
+        if flat < 7.0 {
+            // Follow the flock around the place it was flushed from.
+            let centre = l.anchors[b.flock]
+            let out = b.p.xz - centre
+            let sense = if b.flock % 2usize == 0usize {
+                0.72
+            } else {
+                -0.72
+            }
+            let a = atan2(out.y, out.x) + sense
+            let ring = if b.kind == DUCK {
+                34.0
+            } else {
+                21.0
+            } + 5.0 * sin(b.phase)
+            let q = centre + vec2(a.cos(), a.sin()) * ring
+            let floor = if inside(q) {
+                max(0.0, ground(h, q.x, q.y))
+            } else {
+                b.p.y - 8.0
+            }
+            b.goal = vec3(q.x, floor + 8.5 + 2.4 * sin(b.phase * 2.3), q.y)
+        }
+    } else if b.then == FLYING || (b.goal.xz - l.anchors[b.flock]).len() > 40.0 {
+        if !choose(mut l, mut b, g, h, trees, hide) {
+            b.tour = 4.0
+            b.then = FLYING
+        }
+    }
+    let touring = b.tour > 0.0
+    let landing = !touring && flat < 3.4 && delta.len() < 4.5
+    let mut want = delta
+    if !touring {
+        // Hold height until the glide path meets the perch.
+        want.y += clamp(flat * 0.42 - 1.1, 0.0, 7.0)
+    }
+    let pace = if touring {
+        speed
+    } else {
+        min(speed, 1.3 + flat * if b.kind == DUCK {
+            1.1
+        } else {
+            1.55
+        })
+    }
+    let aim = want * (pace / max(0.02, want.len()))
+    let grip = if landing {
+        7.5
+    } else {
+        2.3
+    }
+    let before = b.v
+    b.v = b.v + (aim - b.v) * (1.0 - exp(-grip * dt))
+    b.p = b.p + b.v * dt
+    if inside(b.p.xz) && !landing {
+        let clearance = max(0.0, ground(h, b.p.x, b.p.z)) + 0.9
+        if b.p.y < clearance {
+            b.p.y = toward(b.p.y, clearance, 6.0, dt)
+            b.v.y = max(b.v.y, 0.8)
+        }
+    }
+    let ground_speed = b.v.xz.len()
+    if ground_speed > 0.5 {
+        let yaw = bearing(b.v.xz)
+        let rate = turn(yaw - b.yaw) / max(dt, 0.001)
+        b.yaw = yaw
+        b.bank = toward(b.bank, clamp(rate * ground_speed * 0.075, -0.95, 0.95), 6.0, dt)
+    }
+    let climb = b.v.y / max(1.0, b.v.len())
+    let work = clamp(0.35 + climb * 2.3 + (b.v - before).y * 0.6 / max(dt, 0.001) * 0.05, 0.0, 1.0)
+    let mut power = work
+    let mut open = 1.0
+    if landing {
+        // Stand on the tail and beat against the last of the speed.
+        power = 0.85
+        b.pitch = toward(b.pitch, 0.72, 9.0, dt)
+    } else {
+        b.pitch = toward(b.pitch, clamp(climb * 0.8, -0.5, 0.7), 7.0, dt)
+        if b.kind == FINCH || b.kind == THRUSH {
+            // Small birds bound. A burst of beats, then a dart with closed wings.
+            let bound = wave(time * if b.kind == FINCH {
+                8.1
+            } else {
+                5.9
+            } + b.phase)
+            if bound < -0.35 && climb < 0.22 {
+                open = 0.24
+                power = 0.0
+                b.v.y -= dt * 3.0
+            } else {
+                power = max(power, 0.8)
+            }
+        } else if b.kind == RAVEN {
+            power *= ramp(-0.55, -0.1, wave(time * 0.93 + b.phase) + climb * 3.0)
+        } else {
+            power = if climb < -0.12 {
+                0.12
+            } else {
+                0.9
+            }
+        }
+    }
+    b.power = toward(b.power, power, 10.0, dt)
+    b.open = toward(b.open, open, 17.0, dt)
+    b.beat += dt * rhythm(b.kind) * (0.82 + 0.25 * b.power)
+    if b.beat > 6.2831853 {
+        b.beat -= 6.2831853 * (b.beat * 0.15915494).floor()
+    }
+    b.gaze = vec2(toward(b.gaze.x, 0.0, 6.0, dt), toward(b.gaze.y, 0.0, 6.0, dt))
+    if !touring && delta.len() < 0.1 + dt * b.v.len() {
+        let splash = b.kind == DUCK
+        settle(mut l, mut b)
+        if splash {
+            ripple(mut l, b.p.xz, time, 0.95)
+            b.v = vec3(heading(b.yaw).x, 0.0, heading(b.yaw).y) * 1.9
+            emit(mut s, SPLASH, -1, b.p, 0.42, 0.45, 0.0)
+        }
+    }
+}
+
+// Heads move in snaps and then hold still while the eye takes a picture.
+fn glance(mut l: Life, mut b: Bird, dt: f32) {
+    b.gaze = b.gaze + (b.aim - b.gaze) * (1.0 - exp(-24.0 * dt))
+    if roll(mut l) < dt * 1.35 {
+        b.aim = vec2(between(mut l, -1.25, 1.25), between(mut l, -0.25, 0.32))
+    }
+}
+
+fn rest(mut b: Bird, dt: f32) {
+    b.open = toward(b.open, 0.0, 9.0, dt)
+    b.power = toward(b.power, 0.0, 12.0, dt)
+    b.bank = toward(b.bank, 0.0, 10.0, dt)
+}
+
+fn upright(kind: i32) -> f32 {
+    match kind {
+        FINCH => 0.42,
+        THRUSH => 0.56,
+        RAVEN => 0.37,
+        _ => 0.06,
+    }
+}
+
+fn feed(mut l: Life, mut b: Bird, g: Game, h: [f32], trees: [Tree], hide: bool, dt: f32) {
+    rest(mut b, dt)
+    b.clock += dt
+    let t = b.clock / max(0.05, b.span)
+    let stand = stance(b.kind)
+    let mut pitch = upright(b.kind)
+    match b.act {
+        PECK => {
+            // Down in a flash, a tug, and up again.
+            let dip = ramp(0.0, 0.22, t) * ramp(1.0, 0.62, t)
+            pitch = mix(pitch, -0.5, dip)
+            b.gaze = vec2(0.0, -0.95 * dip)
+        },
+        HOP => {
+            let q = b.from + (b.goal - b.from) * min(t, 1.0)
+            let arc = 4.0 * t * (1.0 - t) * (0.022 + 0.24 * (b.goal - b.from).len())
+            b.p = q + vec3(0.0, max(0.0, arc), 0.0)
+            pitch += 0.23 * (0.5 - t)
+            b.gaze = vec2(toward(b.gaze.x, 0.0, 14.0, dt), toward(b.gaze.y, 0.0, 14.0, dt))
+        },
+        STROLL => {
+            let dir = heading(b.yaw)
+            let next = b.p.xz + dir * (0.42 * dt)
+            if meadow(g, h, trees, next) {
+                b.p = vec3(next.x, ground(h, next.x, next.y) + stand, next.y)
+            }
+            b.bank = 0.07 * wave(b.clock * 8.6)
+            pitch += 0.05 * wave(b.clock * 17.2)
+            b.gaze = vec2(0.0, 0.05 * wave(b.clock * 17.2))
+        },
+        _ => glance(mut l, mut b, dt),
+    }
+    b.pitch = toward(b.pitch, pitch, 26.0, dt)
+    if t < 1.0 {
+        return
+    }
+    if b.act == HOP {
+        b.p = b.goal
+    }
+    b.clock = 0.0
+    let dice = roll(mut l)
+    if dice < 0.36 {
+        b.act = PECK
+        b.span = between(mut l, 0.24, 0.46)
+    } else if dice < 0.71 {
+        b.yaw = turn(b.yaw + between(mut l, -0.9, 0.9))
+        if (b.p.xz - l.anchors[b.flock]).len() > 7.0 {
+            b.yaw = bearing(l.anchors[b.flock] - b.p.xz)
+        }
+        if b.kind == RAVEN && dice < 0.6 {
+            b.act = STROLL
+            b.span = between(mut l, 0.7, 2.3)
+            return
+        }
+        let reach = if b.kind == RAVEN {
+            0.38
+        } else {
+            between(mut l, 0.07, 0.21)
+        }
+        let q = b.p.xz + heading(b.yaw) * reach
+        if meadow(g, h, trees, q) {
+            b.act = HOP
+            b.span = 0.11 + 0.38 * reach
+            b.from = b.p
+            b.goal = vec3(q.x, ground(h, q.x, q.y) + stand, q.y)
+        }
+    } else if dice > 0.974 || hide {
+        b.tour = 0.0
+        b.then = FLYING
+        b.mode = FLYING
+        b.v = vec3(heading(b.yaw).x, 1.9, heading(b.yaw).y) * 1.3
+    } else {
+        b.act = LOOK
+        b.span = between(mut l, 0.3, 1.6)
+    }
+}
+
+fn sit(mut l: Life, mut b: Bird, hide: bool, dt: f32) {
+    rest(mut b, dt)
+    b.clock += dt
+    if hide {
+        // Asleep, with the bill turned back into the scapulars.
+        b.gaze = b.gaze + (vec2(2.5, -0.35) - b.gaze) * (1.0 - exp(-1.3 * dt))
+        b.pitch = toward(b.pitch, 0.24 + 0.012 * wave(b.clock * 1.9), 3.0, dt)
+        return
+    }
+    glance(mut l, mut b, dt)
+    b.pitch = toward(b.pitch, upright(b.kind), 8.0, dt)
+    if roll(mut l) < dt * 0.13 {
+        b.yaw = turn(b.yaw + between(mut l, -1.9, 1.9))
+    }
+    let patience = if b.kind == RAVEN {
+        0.04
+    } else {
+        0.14
+    }
+    if roll(mut l) < dt * patience {
+        b.tour = if roll(mut l) < 0.3 {
+            6.0
+        } else {
+            0.0
+        }
+        b.then = FLYING
+        b.mode = FLYING
+        b.v = vec3(heading(b.yaw).x, 0.7, heading(b.yaw).y) * 1.8
+    }
+}
+
+fn paddle(mut l: Life, mut b: Bird, g: Game, h: [f32], mut s: Sound, time: f32, night: bool, dt: f32) {
+    b.clock += dt
+    let t = b.clock / max(0.05, b.span)
+    let from = b.p.xz - g.eye.xz
+    let distance = from.len()
+    let pressed = distance < 5.0 + 8.0 * g.noise
+    let mut speed = 0.0
+    let mut pitch = 0.05 + 0.016 * wave(time * 2.1 + b.phase)
+    let mut open = 0.0
+    let mut power = 0.0
+    if pressed && b.act != LOOK {
+        b.act = LOOK
+        b.clock = 0.0
+    }
+    match b.act {
+        UPEND => {
+            let dip = ramp(0.0, 0.16, t) * ramp(1.0, 0.88, t)
+            pitch = mix(pitch, -1.36 + 0.09 * wave(time * 5.3 + b.phase), dip)
+            b.gaze = vec2(0.0, -0.4 * dip)
+        },
+        PECK => {
+            let dip = ramp(0.0, 0.2, t) * ramp(1.0, 0.75, t)
+            pitch = mix(pitch, -0.23, dip)
+            b.gaze = vec2(0.0, -1.1 * dip)
+        },
+        PREEN => {
+            b.gaze = b.gaze + (vec2(2.2 * sign(wave(b.phase)), -0.42 + 0.12 * wave(time * 13.0)) - b.gaze) * (1.0 - exp(-5.0 * dt))
+        },
+        STRETCH => {
+            let rise = ramp(0.0, 0.25, t) * ramp(1.0, 0.76, t)
+            pitch = mix(pitch, 0.86, rise)
+            open = rise
+            power = 0.8 * rise
+        },
+        STROLL => {
+            speed = 0.42
+            glance(mut l, mut b, dt)
+        },
+        _ => glance(mut l, mut b, dt),
+    }
+    if pressed {
+        speed = 1.05
+        b.goal = vec3(b.p.x + from.x / max(distance, 0.5) * 6.0, 0.03, b.p.z + from.y / max(distance, 0.5) * 6.0)
+    }
+    let target = b.goal.xz - b.p.xz
+    if speed > 0.0 && target.len() > 0.5 {
+        b.yaw = turn(b.yaw + clamp(turn(bearing(target) - b.yaw), -1.0, 1.0) * min(1.0, dt * 1.9))
+    }
+    let dir = heading(b.yaw)
+    if !open_water(h, b.p.xz + dir * 1.2, 0.32) {
+        speed = 0.12
+        let home = l.anchors[b.flock]
+        let spot = water(mut l, h, home, 0.0, 8.0, 0.6)
+        if spot.w > 0.0 {
+            b.goal = spot.xyz
+        }
+        b.yaw = turn(b.yaw + 1.6 * dt)
+    }
+    // Each kick of the feet shows as a small surge.
+    let kick = speed * (1.0 + 0.2 * wave(time * 7.3 + b.phase))
+    let flow = b.v.xz + (dir * kick - b.v.xz) * (1.0 - exp(-1.9 * dt))
+    b.v = vec3(flow.x, 0.0, flow.y)
+    let next = b.p.xz + flow * dt
+    if open_water(h, next, 0.2) {
+        b.p = vec3(next.x, b.p.y, next.y)
+    }
+    let sink = if b.act == UPEND {
+        -0.05
+    } else {
+        0.03
+    }
+    b.p.y = toward(b.p.y, sink + 0.011 * wave(time * 1.7 + b.p.x * 1.3 + b.phase), 6.0, dt)
+    b.pitch = toward(b.pitch, pitch, 6.5, dt)
+    b.bank = toward(b.bank, 0.03 * wave(time * 7.3 + b.phase) * min(1.0, speed), 6.0, dt)
+    b.open = toward(b.open, open, 11.0, dt)
+    b.power = toward(b.power, power, 11.0, dt)
+    b.beat = (b.beat + dt * 34.0) % 6.2831853
+    if t < 1.0 {
+        return
+    }
+    b.clock = 0.0
+    let dice = roll(mut l)
+    if dice < 0.47 || pressed {
+        b.act = STROLL
+        b.span = between(mut l, 2.0, 7.0)
+        let home = l.anchors[b.flock]
+        let spot = water(mut l, h, home, 0.0, 8.0, 0.6)
+        if spot.w > 0.0 && !pressed {
+            b.goal = spot.xyz
+        }
+    } else if night {
+        b.act = PREEN
+        b.span = 9.0
+    } else if dice < 0.62 {
+        b.act = UPEND
+        b.span = between(mut l, 2.6, 5.2)
+        ripple(mut l, b.p.xz, time, 0.5)
+    } else if dice < 0.77 {
+        b.act = PECK
+        b.span = between(mut l, 0.7, 1.5)
+    } else if dice < 0.85 {
+        b.act = PREEN
+        b.span = between(mut l, 2.0, 5.0)
+    } else if dice < 0.89 {
+        b.act = STRETCH
+        b.span = 1.35
+        ripple(mut l, b.p.xz, time, 0.42)
+        emit(mut s, WINGS, -1, b.p, 0.5, 0.8, 0.0)
+    } else {
+        b.act = LOOK
+        b.span = between(mut l, 1.0, 3.0)
+    }
+}
+
+// One bird speaks, a few answer within seconds and then the flock is quiet
+// for a minute or two.
+fn converse(mut l: Life, dt: f32) {
+    for i in 0usize..TALKERS {
+        l.talk[i] -= dt
+        if l.talk[i] > 0.0 {
+            continue
+        }
+        l.talk[i] = between(mut l, 50.0, 150.0)
+        for j in 0usize..l.birds.len() {
+            if l.birds[j].flock == FLOCKS - TALKERS + i && roll(mut l) < 0.6 {
+                l.birds[j].call = between(mut l, 0.1, 5.0)
+            }
+        }
+    }
+}
+
+fn voice(mut l: Life, mut b: Bird, mut s: Sound, dt: f32) {
+    if b.call <= 0.0 {
+        return
+    }
+    b.call -= dt
+    if b.call > 0.0 {
+        return
+    }
+    b.call = 0.0
+    let id = if b.kind == RAVEN {
+        CROAK
+    } else {
+        QUACK
+    }
+    b.gaze.y += 0.3
+    emit(mut s, id, -1, b.p, 0.62, if b.coat == 0 {
+        1.0
+    } else {
+        0.88
+    }, roll(mut l))
+}
+
+fn gather(mut l: Life, g: Game, h: [f32], trees: [Tree], c: Climate, hide: bool) {
+    let region = biome(g.eye.xz + g.offset)
+    let ahead = g.eye.xz + heading(g.yaw) * 9.0
+    for f in 0usize..FLOCKS {
+        // Songbirds keep small territories, so the next flock is never far.
+        let range = if f < 2usize {
+            42.0
+        } else {
+            64.0
+        }
+        if (l.anchors[f] - g.eye.xz).len() < range {
+            continue
+        }
+        let duck = f == 3usize
+        let site = ahead + around(mut l, 5.0, 17.0)
+        let spot = if duck {
+            water(mut l, h, g.eye.xz + heading(g.yaw) * 19.0, 0.0, 15.0, 1.0)
+        } else {
+            forage(mut l, g, h, trees, site, 9.0)
+        }
+        if spot.w == 0.0 {
+            continue
+        }
+        l.anchors[f] = vec2(spot.x, spot.z)
+        let coat = match region {
+            4 => 1,
+            2 => 2,
+            1 | 5 => 3,
+            _ => (roll(mut l) * 1.99).trunc_i32(),
+        }
+        for i in 0usize..l.birds.len() {
+            let mut b = l.birds[i]
+            if b.flock != f {
+                continue
+            }
+            if b.kind == FINCH {
+                b.coat = coat
+            }
+            if b.kind == THRUSH {
+                b.coat = if region == 3 {
+                    1
+                } else {
+                    0
+                }
+            }
+            // A new flock is either already at home or comes in from afar.
+            let settled = choose(mut l, mut b, g, h, trees, hide)
+            b.yaw = between(mut l, -3.1, 3.1)
+            if l.clock < 1.0 && settled {
+                settle(mut l, mut b)
+            } else {
+                let far = l.anchors[f] + around(mut l, 58.0, 70.0)
+                b.p = vec3(far.x, 16.0 + max(0.0, g.eye.y), far.y)
+                b.v = vec3(0.0, 0.0, 1.0)
+                b.mode = FLYING
+                b.tour = 0.0
+                b.open = 1.0
+                if !settled {
+                    b.mode = AWAY
+                }
+            }
+            l.birds[i] = b
+        }
+    }
+}
+
+fn startle(mut l: Life, g: Game, mut s: Sound) {
+    for i in 0usize..l.birds.len() {
+        let mut b = l.birds[i]
+        if b.mode != PERCHED && b.mode != FEEDING && b.mode != AFLOAT {
+            continue
+        }
+        let distance = (b.p - g.eye).len()
+        let scared = distance < nerve(b.kind, b.p.y - g.eye.y, g.noise) && b.fright == 0.0
+        if !scared {
+            continue
+        }
+        l.birds[i].fright = 0.01
+        for j in 0usize..l.birds.len() {
+            let o = l.birds[j]
+            if o.flock == b.flock && o.fright == 0.0 && o.mode != FLYING && o.mode != AWAY && (o.p - b.p).len() < 14.0 {
+                l.birds[j].fright = between(mut l, 0.05, 0.62)
+            }
+        }
+        if b.kind == RAVEN || b.kind == DUCK {
+            emit(mut s, if b.kind == RAVEN {
+                CROAK
+            } else {
+                QUACK
+            }, -1, b.p, 0.95, 1.0, 1.0)
+            l.birds[i].call = 0.0
+        }
+    }
+}
+
+fn flocks(mut l: Life, g: Game, h: [f32], trees: [Tree], mut s: Sound, c: Climate, time: f32, light: f32, dt: f32) {
+    let hide = c.storm > 0.3 || light < 0.22
+    l.search -= dt
+    if l.search <= 0.0 {
+        l.search = 1.1
+        gather(mut l, g, h, trees, c, hide)
+    }
+    startle(mut l, g, mut s)
+    converse(mut l, dt)
+    for i in 0usize..l.birds.len() {
+        let mut b = l.birds[i]
+        if b.mode == AWAY {
+            continue
+        }
+        if b.fright > 0.0 && b.mode != FLYING {
+            b.fright -= dt
+            if b.fright <= 0.0 {
+                let tour = between(mut l, 5.0, 11.0)
+                if b.kind == DUCK {
+                    ripple(mut l, b.p.xz, time, 0.9)
+                    emit(mut s, SPLASH, -1, b.p, 0.4, 0.4, 0.0)
+                }
+                b.then = FLYING
+                take_off(mut l, mut b, g, mut s, tour)
+            }
+        }
+        match b.mode {
+            FLYING => fly(mut l, mut b, g, h, trees, mut s, time, hide, dt),
+            FEEDING => feed(mut l, mut b, g, h, trees, hide, dt),
+            AFLOAT => paddle(mut l, mut b, g, h, mut s, time, light < 0.22, dt),
+            _ => sit(mut l, mut b, hide, dt),
+        }
+        if !hide {
+            voice(mut l, mut b, mut s, dt)
+        }
+        l.birds[i] = b
+    }
+}
+
+fn travellers(mut l: Life, g: Game, mut s: Sound, c: Climate, time: f32, light: f32, dt: f32) {
+    let gone = max(ramp(0.25, 0.6, c.storm), ramp(0.35, 0.1, light))
+    l.absence += clamp(gone - l.absence, -dt * 0.045, dt * 0.045)
+    let drift = g.eye.xz - l.aerie
+    if drift.len() > 70.0 {
+        l.aerie = l.aerie + drift * (dt * 0.05)
+    }
+    let point = skein(l.flyway, l.absence, time, 0usize).p
+    s.stage[SKEIN_X] = point.x
+    s.stage[SKEIN_Y] = point.y
+    s.stage[SKEIN_Z] = point.z
+    if l.absence > 0.5 {
+        return
+    }
+    l.scream -= dt
+    if l.scream < 0.0 {
+        l.scream = between(mut l, 38.0, 95.0)
+        emit(mut s, SCREAM, -1, soar(l, time).p, 1.0, 1.0, roll(mut l))
+    }
+    l.honk -= dt
+    if l.honk < 0.0 {
+        l.honk = between(mut l, 45.0, 140.0)
+        emit(mut s, GEESE, SKEIN, point, 0.85, between(mut l, 0.86, 1.1), roll(mut l))
+    }
+}
+
+fn frame(front: vec3, bank: f32) -> [vec3; 2] {
+    let side = cross(front, vec3(0.0, 1.0, 0.0)).normalize()
+    let up = cross(side, front)
+    let tilt = spin(bank)
+    [front, up * tilt.x + side * tilt.y]
+}
+
+// A goose flies in the upwash beside the bird ahead. The spacing opens and
+// closes as each one hunts for it, and the beat passes down the line.
+fn skein(flyway: f32, absence: f32, time: f32, i: usize) -> Pose {
+    let rank = ((i + 1usize) / 2usize).to_f32()
+    let hand = if i % 2usize == 0usize {
+        1.0
+    } else {
+        -1.0
+    }
+    let sway = time * 0.31 + rank * 0.45 + hand * 0.6
+    let a = time * 0.207 + 0.536 - 0.036 * rank * (1.0 + 0.18 * wave(sway))
+    let course = spin(a)
+    let along = vec2(-38.0 * course.y, 49.0 * course.x).normalize()
+    let across = vec2(-along.y, along.x)
+    let abreast = hand * rank * (1.6 + 0.22 * wave(sway * 0.83 + 1.1)) + 0.12 * wave(time * 0.9 + rank * 2.0)
+    let q = flyover(a) + across * abreast + vec2(0.6, -0.8) * (absence * absence * 900.0)
+    let y = flyway - 1.5 * wave(a * 2.0 + 1.5707963) + 0.17 * rank + 0.21 * wave(time * 0.71 + rank * 2.2 + hand)
+    let glide = ramp(-0.96, -0.7, wave(time * 0.37 + rank * 0.45))
+    let axes = frame(vec3(along.x, 0.02 * wave(a * 2.0), along.y).normalize(), -0.17 + 0.05 * wave(time * 0.8 + rank * 1.9))
+    let beat = time * rhythm(GOOSE) - rank * 0.85 + hand * 0.2
+    Pose {
+        // The body rides up on each downstroke.
+        p: vec3(q.x, y - 0.028 * wave(beat) * glide, q.y),
+        front: axes[0],
+        up: axes[1],
+        open: 1.0,
+        beat,
+        power: 0.88 * glide,
+        fan: 0.1,
+        gaze: vec2(0.12 * wave(time * 0.53 + rank * 3.1), 0.0),
+        carriage: -0.08,
+        legs: 0.0,
+    }
+}
+
+fn soar(l: Life, time: f32) -> Pose {
+    let r = 33.0 + 11.0 * wave(time * 0.043)
+    let a = time * 0.24 + 0.7 * wave(time * 0.043)
+    let course = spin(a)
+    let centre = l.aerie + vec2(wave(time * 0.017), wave(time * 0.013 + 1.5707963)) * 17.0
+    let q = centre + course * r + vec2(-0.7, -0.7) * (l.absence * l.absence * 1100.0)
+    let along = vec3(-course.y, 0.03, course.x).normalize()
+    let axes = frame(along, 0.3 + 0.05 * wave(time * 0.61))
+    let effort = ramp(0.93, 0.985, wave(time * 0.29))
+    Pose {
+        p: vec3(q.x, l.flyway + 27.0 + 6.0 * wave(time * 0.071), q.y),
+        front: axes[0],
+        up: axes[1],
+        open: 1.0,
+        beat: time * rhythm(EAGLE),
+        power: 0.75 * effort,
+        fan: 0.62 + 0.2 * wave(time * 0.43),
+        gaze: vec2(0.6 * wave(time * 0.37), -0.5),
+        carriage: 0.0,
+        legs: 0.0,
+    }
+}
+
+fn shoals(mut l: Life, g: Game, h: [f32], time: f32, dt: f32) {
+    let feet = g.eye.y - if g.swimming {
+        0.42
+    } else {
+        EYE
+    }
+    let wading = feet < -0.05 && ground(h, g.eye.x, g.eye.z) < 0.0
+    let reach = if wading && g.velocity.xz.len() > 0.25 || g.splash > 0.0 {
+        3.4 + 2.6 * g.splash
+    } else {
+        0.0
+    }
+    let threat = vec3(g.eye.x, reach, g.eye.z)
+    for k in 0usize..l.shoals.len() {
+        let trout = k == 2usize
+        let mut c = l.shoals[k]
+        if (c.xz - g.eye.xz).len() > 27.0 {
+            let depth = if trout {
+                1.25
+            } else {
+                0.42
+            }
+            if roll(mut l) < dt * 3.0 || l.clock < 0.5 {
+                let spot = water(mut l, h, g.eye.xz, 4.5, 19.0, depth)
+                let bed = if spot.w > 0.0 {
+                    ground(h, spot.x, spot.z)
+                } else {
+                    -90.0
+                }
+                if bed > -depth - 1.3 {
+                    l.shoals[k] = vec3(spot.x, bed, spot.z)
+                    l.courses[k] = l.shoals[k]
+                    for i in k * MINNOWS..min(l.fish.len(), (k + 1usize) * MINNOWS) {
+                        let o = around(mut l, 0.05, 0.7)
+                        l.fish[i] = Fish {
+                            p: vec3(spot.x + o.x, bed * 0.5, spot.z + o.y),
+                            v: vec3(0.1, 0.0, 0.0),
+                            yaw: 0.0,
+                            beat: o.x * 9.0,
+                            alarm: 0.0,
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        let gap = l.courses[k].xz - c.xz
+        if gap.len() < 0.3 || roll(mut l) < dt * 0.06 {
+            let spot = water(mut l, h, c.xz, 0.6, 4.2, if trout {
+                1.1
+            } else {
+                0.36
+            })
+            if spot.w > 0.0 && ground(h, spot.x, spot.z) > -2.9 {
+                l.courses[k] = vec3(spot.x, 0.0, spot.z)
+            }
+        } else {
+            let pull = gap * (0.24 * dt / gap.len())
+            c.x += pull.x
+            c.z += pull.y
+            c.y = ground(h, c.x, c.z)
+            l.shoals[k] = c
+        }
+        for i in k * MINNOWS..min(l.fish.len(), (k + 1usize) * MINNOWS) {
+            let mut f = l.fish[i]
+            swim(mut f, h, i, c, threat, trout, time, dt)
+            l.fish[i] = f
+        }
+    }
+}
+
+// `threat` is where the player wades, with the reach of the commotion in y.
+fn swim(mut f: Fish, h: [f32], i: usize, centre: vec3, threat: vec3, trout: bool, time: f32, dt: f32) {
+    let k = i.to_f32()
+    let wide = if trout {
+        1.5
+    } else {
+        0.52
+    }
+    let own = vec2(wave(k * 2.4 + time * 0.31), wave(k * 1.7 - time * 0.23 + 1.5707963)) * (wide * (0.35 + 0.65 * fract(k * 0.618)))
+    let away = f.p.xz - threat.xz
+    let range = away.len()
+    if range < threat.y {
+        // One flick of the tail and gone, each on its own line.
+        let side = hash(i.to_u32() * 97u32 + (time * 3.0).trunc_i32().to_u32()) - 0.5
+        let d = away * (1.0 / max(range, 0.2)) + vec2(-away.y, away.x) * (side * 1.7 / max(range, 0.2))
+        f.alarm = 1.0
+        f.v = vec3(d.x, 0.0, d.y) * 3.3
+    }
+    f.alarm = max(0.0, f.alarm - dt * 0.42)
+    let to = centre.xz + own - f.p.xz
+    let calm = to * (0.85 / max(0.6, to.len()) * min(1.0, to.len() * 1.6))
+    let haste = 1.0 - f.alarm
+    f.v.x = toward(f.v.x, calm.x, 0.9 + 2.1 * haste, dt)
+    f.v.z = toward(f.v.z, calm.y, 0.9 + 2.1 * haste, dt)
+    let mut q = f.p + f.v * dt
+    if !inside(q.xz) || ground(h, q.x, q.z) > -0.24 {
+        f.v.x *= -0.3
+        f.v.z *= -0.3
+        q = f.p
+    }
+    let bed = ground(h, q.x, q.z)
+    let level = if trout {
+        bed + 0.34 + 0.1 * wave(k + time * 0.4)
+    } else {
+        mix(bed + 0.1, -0.13, 0.5 + 0.28 * wave(k * 1.9 + time * 0.27))
+    }
+    q.y = clamp(toward(q.y, level, 1.5, dt), bed + 0.05, -0.08)
+    let speed = f.v.xz.len()
+    if speed > 0.03 {
+        f.yaw = turn(f.yaw + turn(bearing(f.v.xz) - f.yaw) * (1.0 - exp(-(3.0 + 7.0 * speed) * dt)))
+    }
+    f.beat = (f.beat + dt * (4.0 + 26.0 * min(speed, 2.0))) % 6.2831853
+    f.p = q
+}
+
+// Trout take flies from below. The ring spreads, and now and then the whole
+// fish follows its supper into the air.
+fn rises(mut l: Life, g: Game, h: [f32], mut s: Sound, c: Climate, time: f32, light: f32, dt: f32) {
+    if l.leap.w >= 0.0 {
+        l.leap.w += dt / 0.74
+        if l.leap.w >= 1.0 {
+            l.leap.w = -1.0
+            let end = l.leap.xz + heading(l.leap_yaw) * 0.83
+            ripple(mut l, end, time, 1.0)
+            emit(mut s, SPLASH, -1, vec3(end.x, 0.0, end.y), 0.4, 0.3, 0.0)
+        }
+    }
+    l.rise -= dt
+    if l.rise > 0.0 {
+        return
+    }
+    let dusk = light * (1.0 - light) * 4.0
+    l.rise = between(mut l, 2.4, 7.6) * (1.0 - 0.5 * dusk) * (1.0 + 2.0 * c.storm)
+    let spot = water(mut l, h, g.eye.xz + heading(g.yaw) * 14.0, 0.0, 21.0, 0.75)
+    if spot.w == 0.0 {
+        return
+    }
+    let leaping = roll(mut l) < 0.17 && l.leap.w < 0.0
+    let strength = if leaping {
+        0.85
+    } else {
+        between(mut l, 0.4, 0.72)
+    }
+    ripple(mut l, vec2(spot.x, spot.z), time, strength)
+    if leaping {
+        l.leap = vec4(spot.x, 0.0, spot.z, 0.0)
+        l.leap_yaw = between(mut l, -3.1, 3.1)
+    }
+    if (vec2(spot.x, spot.z) - g.eye.xz).len() < 16.0 {
+        emit(mut s, SPLASH, -1, vec3(spot.x, 0.0, spot.z), 0.13, 0.2, 0.0)
+    }
+}
+
+fn colonize(mut l: Life, g: Game, h: [f32], lamps: [vec4], slot: usize, light: f32, calm: bool) -> Insect {
+    let day = light > 0.5
+    let nothing = Insect {
+        kind: 0,
+        home: vec3(0.0),
+        p: vec3(0.0),
+        v: vec3(0.0),
+        goal: vec3(0.0),
+        clock: 0.0,
+        beat: 0.0,
+        alive: 0.0,
+        tone: 0.0,
+        glow: 0.0,
+    }
+    if !calm || light > 0.12 && !day {
+        return nothing
+    }
+    let kind = if day {
+        if slot < 10usize {
+            BUTTERFLY
+        } else if slot < 15usize {
+            DRAGONFLY
+        } else {
+            0
+        }
+    } else if slot < 4usize {
+        MOTH
+    } else {
+        FIREFLY
+    }
+    // Day fliers mix around the player. A firefly colony hangs further off,
+    // where its lights can be seen against the trees.
+    let mut home = g.eye.xz + if day {
+        heading(g.yaw) * 4.5 + around(mut l, 0.6, 7.5)
+    } else {
+        heading(g.yaw) * 8.5 + around(mut l, 0.6, 7.0)
+    }
+    if kind == MOTH {
+        let lamp = lamps[slot % 2usize]
+        if lamp.w <= 0.0 || (lamp.xz - g.eye.xz).len() > 24.0 {
+            return nothing
+        }
+        home = lamp.xz
+        return Insect {
+            kind,
+            home: lamp.xyz,
+            p: lamp.xyz + vec3(0.4, 0.2, 0.0),
+            goal: lamp.xyz,
+            beat: roll(mut l) * 6.0,
+            tone: roll(mut l),
+            clock: 0.0,
+            ..nothing,
+        }
+    }
+    if kind == 0 || !inside(home) {
+        return nothing
+    }
+    let y = ground(h, home.x, home.y)
+    let region = biome(home + g.offset)
+    let suited = match kind {
+        BUTTERFLY => y > 0.35 && region != 2 && (region != 3 || slot < 2usize) && (region != 1 || slot < 4usize) && field(home * 0.82 + vec2(37.0)) > 0.5,
+        DRAGONFLY => y < 0.3 && y > -1.3 && region != 2,
+        _ => y > -0.4 && region != 2 && region != 3,
+    }
+    if !suited {
+        return nothing
+    }
+    let p = vec3(home.x, max(0.0, y) + between(mut l, 0.35, 1.0), home.y)
+    Insect {
+        kind,
+        home: p,
+        p,
+        goal: p,
+        beat: roll(mut l) * 6.0,
+        tone: roll(mut l),
+        clock: between(mut l, 0.0, 3.0),
+        ..nothing,
+    }
+}
+
+fn hum(mut l: Life, g: Game, h: [f32], lamps: [vec4], c: Climate, time: f32, light: f32, dt: f32) {
+    let calm = c.storm < 0.16
+    for i in 0usize..l.insects.len() {
+        let mut a = l.insects[i]
+        let diurnal = a.kind == BUTTERFLY || a.kind == DRAGONFLY
+        let stay = a.kind != 0 && calm && (a.home.xz - g.eye.xz).len() < if a.kind == MOTH {
+            26.0
+        } else {
+            14.0
+        } && if diurnal {
+            light > 0.45
+        } else {
+            light < 0.16
+        }
+        if !stay {
+            a.alive -= dt * 1.6
+            if a.alive <= 0.0 {
+                a.alive = 0.0
+                a.kind = 0
+                if roll(mut l) < dt * 2.5 || l.clock < 0.5 {
+                    a = colonize(mut l, g, h, lamps, i, light, calm)
+                }
+            }
+            l.insects[i] = a
+            if a.kind == 0 {
+                continue
+            }
+        } else {
+            a.alive = min(1.0, a.alive + dt * 1.2)
+        }
+        a.clock -= dt
+        let near = (a.p - g.eye).len() < 1.7
+        match a.kind {
+            BUTTERFLY => flutter(mut l, mut a, g, h, c, time, near, dt),
+            DRAGONFLY => dart(mut l, mut a, h, near, dt),
+            MOTH => circle(mut a, time, i, dt),
+            _ => wander(mut a, h, time, i, dt),
+        }
+        l.insects[i] = a
+    }
+}
+
+fn flutter(mut l: Life, mut a: Insect, g: Game, h: [f32], c: Climate, time: f32, near: bool, dt: f32) {
+    let flower = max(0.0, ground(h, a.goal.x, a.goal.z)) + 0.27 + 0.1 * a.tone
+    let resting = a.glow > 0.5
+    if resting {
+        // Basking. The wings open slowly and close again.
+        a.beat = 1.15 + 0.95 * wave(time * 1.3 + a.tone * 9.0)
+        a.v = vec3(0.0)
+        if a.clock < 0.0 || near {
+            a.glow = 0.0
+            a.clock = between(mut l, 3.0, 8.0)
+            let o = around(mut l, 0.6, 3.4)
+            a.goal = vec3(a.home.x + o.x, 0.0, a.home.z + o.y)
+        }
+        return
+    }
+    let to = vec2(a.goal.x - a.p.x, a.goal.z - a.p.z)
+    let landing = a.clock < 0.0
+    let level = if landing && to.len() < 0.5 {
+        flower
+    } else {
+        flower + 0.38 + 0.24 * wave(time * 1.9 + a.tone * 17.0)
+    }
+    let dance = vec3(wave(time * 7.1 + a.tone * 31.0) + wave(time * 4.3 + a.tone * 11.0), 1.7 * wave(time * 9.7 + a.tone * 23.0), wave(time * 6.3 + a.tone * 41.0 + 1.5707963) + wave(time * 3.7)) * if landing && to.len() < 0.3 {
+        0.18
+    } else {
+        0.62
+    }
+    let pull = to * (0.95 / max(0.35, to.len()))
+    let wind = c.wind * (0.4 * c.gust)
+    let want = vec3(pull.x + wind.x, (level - a.p.y) * 2.6, pull.y + wind.y) + dance
+    a.v = a.v + (want - a.v) * (1.0 - exp(-7.0 * dt))
+    a.p = a.p + a.v * dt
+    a.p.y = max(a.p.y, max(0.0, ground(h, a.p.x, a.p.z)) + 0.1)
+    // An uneven beat of about nine strokes a second, with short glides.
+    a.beat += dt * 57.0 * ramp(-1.2, -0.3, wave(time * 3.1 + a.tone * 13.0) + 0.3)
+    a.beat = a.beat % 6.2831853
+    if landing && to.len() < 0.07 && abs(a.p.y - flower) < 0.07 {
+        a.glow = 1.0
+        a.clock = between(mut l, 2.0, 6.5)
+    } else if !landing && to.len() < 0.5 {
+        let o = around(mut l, 0.6, 3.4)
+        a.goal = vec3(a.home.x + o.x, 0.0, a.home.z + o.y)
+    }
+}
+
+// Hold a beat, perfectly still, then move faster than the eye can follow.
+fn dart(mut l: Life, mut a: Insect, h: [f32], near: bool, dt: f32) {
+    if a.clock < 0.0 || near && a.clock > 0.2 {
+        a.clock = between(mut l, 0.5, 2.6)
+        let o = around(mut l, 0.4, 3.1)
+        let q = a.home.xz + o
+        let floor = if inside(q) {
+            max(0.0, ground(h, q.x, q.y))
+        } else {
+            0.0
+        }
+        a.goal = vec3(q.x, floor + between(mut l, 0.26, 1.05), q.y)
+    }
+    let want = (a.goal - a.p) * 6.5
+    let limit = 5.6 / max(5.6, want.len())
+    a.v = a.v + (want * limit - a.v) * (1.0 - exp(-11.0 * dt))
+    a.p = a.p + a.v * dt + vec3(0.0, 0.03 * dt * wave(a.clock * 9.0), 0.0)
+    let level = a.v.xz.len()
+    if level > 0.25 {
+        a.glow = turn(a.glow + turn(bearing(a.v.xz) - a.glow) * (1.0 - exp(-15.0 * dt)))
+    }
+    a.beat = (a.beat + dt * 190.0) % 6.2831853
+}
+
+fn circle(mut a: Insect, time: f32, i: usize, dt: f32) {
+    let k = i.to_f32() * 2.1 + a.tone * 5.0
+    let w = time * (2.7 + a.tone)
+    let r = 0.33 + 0.2 * wave(time * 1.3 + k) + 0.1 * wave(time * 5.7 + k * 3.0)
+    let goal = a.home + vec3(r * wave(w + k + 1.5707963), 0.12 + 0.24 * wave(time * 2.3 + k) + 0.07 * wave(time * 9.1), r * wave(w * 0.93 + k))
+    let before = a.p
+    a.p = a.p + (goal - a.p) * (1.0 - exp(-7.0 * dt))
+    a.v = (a.p - before) * (1.0 / max(dt, 0.001))
+    a.beat = (a.beat + dt * 83.0) % 6.2831853
+}
+
+// Each firefly signs its own slow letter J and then goes dark.
+fn wander(mut a: Insect, h: [f32], time: f32, i: usize, dt: f32) {
+    let k = i.to_f32() * 1.7 + a.tone * 6.0
+    let cycle = fract(time / (3.3 + 1.2 * a.tone) + a.tone * 3.0)
+    let lit = ramp(0.0, 0.03, cycle) * ramp(0.36, 0.16, cycle)
+    a.glow = lit
+    let swoop = 0.34 * ramp(0.0, 0.07, cycle) * ramp(0.33, 0.05, cycle)
+    let q = a.home.xz + vec2(1.6 * wave(time * 0.21 + k) + 0.5 * wave(time * 0.67 + k * 2.0), 1.5 * wave(time * 0.18 + k * 1.7 + 1.5707963))
+    let floor = if inside(a.p.xz) {
+        max(0.0, ground(h, a.p.x, a.p.z))
+    } else {
+        a.p.y - 1.0
+    }
+    let goal = vec3(q.x, floor + 0.85 + 0.75 * a.tone + 0.28 * wave(time * 0.37 + k * 1.3) - swoop, q.y)
+    a.p = a.p + (goal - a.p) * (1.0 - exp(-1.6 * dt))
+}
+
+fn splashes(mut l: Life, g: Game, h: [f32], c: Climate, time: f32) {
+    let rain = ramp(0.31, 0.94, c.storm)
+    for i in 0usize..l.drops.len() {
+        let d = l.drops[i]
+        if time - d.w < BURST && time >= d.w {
+            continue
+        }
+        if rain == 0.0 || i.to_f32() > rain * 72.0 {
+            l.drops[i].w = -9.0
+            continue
+        }
+        let p = g.eye.xz + heading(g.yaw) * 2.6 + around(mut l, 0.0, 5.6)
+        if !inside(p) {
+            continue
+        }
+        let floor = ground(h, p.x, p.y)
+        let mut y = if floor < 0.0 {
+            swell(p, time, c.gust)
+        } else {
+            floor
+        }
+        for j in 0usize..g.count.to_usize() {
+            let b = g.blocks[j]
+            if b.x == p.x.floor().trunc_i32() && b.z == p.y.floor().trunc_i32() {
+                y = max(y, foot(g, h, b) + height(b))
+            }
+        }
+        l.drops[i] = vec4(p.x, y, p.y, time - BURST * roll(mut l) * (1.0 - min(1.0, l.clock)))
+    }
+}
+
+/// Advance everything by one frame. Only the open valley is inhabited.
+pub fn step(mut l: Life, g: Game, h: [f32], trees: [Tree], lamps: [vec4], mut s: Sound, c: Climate, time: f32, light: f32, dt: f32) {
+    if g.realm != 0 || dt <= 0.0 {
+        return
+    }
+    if g.depth > 1.5 {
+        return
+    }
+    flocks(mut l, g, h, trees, mut s, c, time, light, dt)
+    travellers(mut l, g, mut s, c, time, light, dt)
+    shoals(mut l, g, h, time, dt)
+    rises(mut l, g, h, mut s, c, time, light, dt)
+    hum(mut l, g, h, lamps, c, time, light, dt)
+    splashes(mut l, g, h, c, time)
+    l.clock += dt
+}
+
+/// A duck as the water feels it.
+pub fn swimmer(l: Life, i: usize) -> Swimmer {
+    let b = l.birds[l.birds.len() - DUCKS + i]
+    Swimmer {
+        at: b.p.xz,
+        dir: heading(b.yaw),
+        speed: b.v.xz.len(),
+        beam: if b.mode == AFLOAT {
+            0.09
+        } else {
+            0.0
+        },
+    }
+}
+
+/// Rings and sparks the shaders draw over the finished picture.
+pub fn trace(l: Life, realm: i32, mut f: [f32]) {
+    for i in 0usize..f.len() {
+        f[i] = 0.0
+    }
+    if realm != 0 {
+        return
+    }
+    for i in 0usize..8usize {
+        put(mut f, i, l.rings[i])
+    }
+    let mut n = 0usize
+    for i in 0usize..l.insects.len() {
+        let a = l.insects[i]
+        if a.kind == FIREFLY && a.glow * a.alive > 0.01 && n < 10usize {
+            put(mut f, 8usize + n, vec4(a.p, a.glow * a.alive))
+            n += 1usize
+        }
+    }
+}
+
+fn put(mut f: [f32], i: usize, v: vec4) {
+    f[i * 4usize] = v.x
+    f[i * 4usize + 1usize] = v.y
+    f[i * 4usize + 2usize] = v.z
+    f[i * 4usize + 3usize] = v.w
+}
+
+fn posture(b: Bird) -> Pose {
+    let level = heading(b.yaw)
+    let slope = spin(b.pitch)
+    let front = vec3(level.x * slope.x, slope.y, level.y * slope.x)
+    let axes = frame(front, b.bank)
+    let flying = b.mode == FLYING
+    let grounded = b.mode == PERCHED || b.mode == FEEDING
+    Pose {
+        p: b.p,
+        front: axes[0],
+        up: axes[1],
+        open: b.open,
+        beat: b.beat,
+        power: b.power,
+        fan: if flying {
+            0.18 + 0.7 * clamp(b.pitch, 0.0, 1.0)
+        } else {
+            0.05
+        },
+        gaze: b.gaze,
+        carriage: if flying {
+            0.05
+        } else if b.kind == DUCK {
+            0.86
+        } else {
+            0.42
+        },
+        legs: if grounded {
+            1.0
+        } else if flying && b.pitch > 0.5 {
+            0.6
+        } else {
+            0.0
+        },
+    }
+}
+
+fn flutterer(a: Insect) -> Axes {
+    let yaw = if a.v.xz.len() > 0.05 {
+        bearing(a.v.xz)
+    } else {
+        a.tone * 6.0
+    }
+    let level = heading(yaw)
+    facing(a.p, vec3(level.x * 0.94, 0.34, level.y * 0.94).normalize())
+}
+
+// How a butterfly or a moth holds its wings.
+fn wings(a: Insect) -> Flying {
+    let moth = a.kind == MOTH
+    let size = if moth {
+        0.026 + 0.01 * a.tone
+    } else {
+        0.041 + 0.015 * a.tone
+    }
+    let lift = if a.glow > 0.5 && !moth {
+        a.beat * 0.66
+    } else {
+        0.36 + 1.02 * a.beat.sin()
+    }
+    Flying { size: size * a.alive, lift, tone: a.tone, moth }
+}
+
+fn hover(a: Insect) -> Axes {
+    let level = heading(a.glow)
+    let tilt = clamp(a.v.xz.len() * 0.07, 0.0, 0.4)
+    facing(a.p, vec3(level.x * tilt.cos(), -tilt.sin(), level.y * tilt.cos()))
+}
+
+/// Draw whatever the camera could see, with fine anatomy only close by.
+pub fn render(mut v: [f32], mut ids: [u32], mut m: Mesh, l: Life, g: Game, time: f32) {
+    if g.realm != 0 || g.depth > 1.5 {
+        return
+    }
+    let look = vec3(g.yaw.sin() * g.pitch.cos(), g.pitch.sin(), -g.yaw.cos() * g.pitch.cos())
+    for i in 0usize..l.birds.len() {
+        let b = l.birds[i]
+        let d = b.p - g.eye
+        let range = d.len()
+        if b.mode == AWAY || range > 120.0 || range > 5.0 && dot(apparent(g, b.p), look) < range * 0.2 {
+            continue
+        }
+        let small = b.kind == FINCH || b.kind == THRUSH
+        if small && range > 62.0 {
+            continue
+        }
+        draw(mut v, mut ids, mut m, posture(b), b.kind, b.coat, range < if small {
+            15.0
+        } else {
+            26.0
+        })
+    }
+    if l.absence < 0.97 {
+        let high = soar(l, time)
+        if dot(apparent(g, high.p), look) > 0.0 {
+            draw(mut v, mut ids, mut m, high, EAGLE, 0, true)
+        }
+        for i in 0usize..7usize {
+            let goose = skein(l.flyway, l.absence, time, i)
+            let d = goose.p - g.eye
+            if dot(apparent(g, goose.p), look) > 0.0 {
+                draw(mut v, mut ids, mut m, goose, GOOSE, 0, d.len() < 45.0)
+            }
+        }
+    }
+    for i in 0usize..l.fish.len() {
+        let f = l.fish[i]
+        let d = f.p - g.eye
+        if d.len() > 21.0 || l.shoals[min(2usize, i / MINNOWS)].x > 8000.0 || dot(d, look) < 0.0 {
+            continue
+        }
+        let trout = i >= 2usize * MINNOWS
+        let ahead = heading(f.yaw)
+        let size = if trout {
+            0.42 + 0.12 * hash(i.to_u32() * 31u32)
+        } else {
+            0.125 + 0.055 * hash(i.to_u32() * 31u32)
+        }
+        let stroke = Swimming {
+            beat: f.beat,
+            flick: 0.12 + 0.13 * min(1.0, f.v.xz.len()),
+            size,
+            trout,
+        }
+        fish(mut v, mut ids, mut m, facing(f.p, vec3(ahead.x, 0.0, ahead.y)), stroke)
+    }
+    if l.leap.w >= 0.0 {
+        let t = l.leap.w
+        let ahead = heading(l.leap_yaw)
+        let slope = 1.5 * (1.0 - 2.0 * t)
+        let front = vec3(ahead.x, slope, ahead.y).normalize()
+        let p = vec3(l.leap.x + ahead.x * 0.83 * t, 1.62 * t * (1.0 - t) - 0.06, l.leap.z + ahead.y * 0.83 * t)
+        fish(mut v, mut ids, mut m, facing(p, front), Swimming {
+            beat: t * 21.0,
+            flick: 0.31,
+            size: 0.37,
+            trout: true,
+        })
+    }
+    for i in 0usize..l.insects.len() {
+        let a = l.insects[i]
+        let d = a.p - g.eye
+        if a.kind == 0 || a.alive <= 0.0 || dot(d, look) < 0.0 || d.len() > 24.0 {
+            continue
+        }
+        match a.kind {
+            BUTTERFLY | MOTH => butterfly(mut v, mut ids, mut m, flutterer(a), wings(a)),
+            DRAGONFLY => {
+                let tone = if a.tone < 0.5 {
+                    vec3(0.013, 0.094, 0.183)
+                } else {
+                    vec3(0.223, 0.031, 0.013)
+                }
+                dragonfly(mut v, mut ids, mut m, hover(a), 0.041 * a.alive, a.beat, tone)
+            },
+            _ => {
+                let dir = vec3(sin(a.tone * 40.0), 0.3, cos(a.tone * 40.0)).normalize()
+                firefly(mut v, mut ids, mut m, facing(a.p, dir), a.alive, a.glow)
+            },
+        }
+    }
+}
+
+/// Whether a drop has just burst, or has only now fallen back.
+pub fn pattering(l: Life, time: f32) -> bool {
+    for i in 0usize..l.drops.len() {
+        let age = time - l.drops[i].w
+        if age >= 0.0 && age < 2.0 * BURST {
+            return true
+        }
+    }
+    false
+}
+
+pub fn patter(mut v: [f32], mut ids: [u32], mut m: Mesh, l: Life, time: f32) {
+    for i in 0usize..l.drops.len() {
+        burst(mut v, mut ids, mut m, l.drops[i], time)
+    }
+}
+
+// Each raindrop throws up a ring of beads that fall back around it.
+fn burst(mut v: [f32], mut ids: [u32], mut m: Mesh, d: vec4, time: f32) {
+    let age = time - d.w
+    if age < 0.0 || age > BURST {
+        return
+    }
+    let own = d.x * 7.31 + d.z * 3.77 + d.w
+    let key = ((own - floor(own)) * 65536.0).trunc_i32().to_u32() * 37u32
+    for k in 0usize..BEADS {
+        let key = key + k.to_u32() * 4u32
+        let y = (0.5 + 0.62 * hash(key)) * age - 4.9 * age * age
+        if y < 0.0 {
+            continue
+        }
+        let out = 0.004 + (0.09 + 0.23 * hash(key + 1u32)) * age
+        let turn = spin(6.2831853 * (k.to_f32() + 0.7 * hash(key + 2u32)) / BEADS.to_f32())
+        let fine = hash(key + 3u32)
+        mote(mut v, mut ids, mut m, d.xyz + vec3(turn.x * out, y, turn.y * out), 0.0009 + 0.0017 * fine * fine, 2.0, fine, 1.0)
+    }
+}
+
+test "a raindrop bursts at once and every bead has fallen back when it ends" {
+    let drop = vec4(-3.0, 0.0, 4.0, -0.2)
+    let mut v = [0.0; 4096]
+    let mut ids = [0u32; 512]
+    let mut beads = [0usize; 4]
+    for i in 0usize..4usize {
+        let mut m = Mesh { vertex: 0usize, index: 0usize, realm: 0, offset: vec2(0.0) }
+        burst(mut v, mut ids, mut m, drop, [-0.3, -0.19, -0.1, 0.1][i])
+        beads[i] = m.index / 6usize
+    }
+    assert beads == [0usize, BEADS, BEADS, 0usize]
+}
+
+test "a careful approach gets nearer than a run, and ravens are the wariest" {
+    for kind in [FINCH, THRUSH, RAVEN, DUCK] {
+        assert nerve(kind, 0.0, 0.05) < 4.5
+        assert nerve(kind, 0.0, 0.55) > nerve(kind, 0.0, 0.05) * 1.8
+        assert nerve(kind, 9.0, 0.55) < nerve(kind, 0.0, 0.55)
+        assert nerve(RAVEN, 0.0, 0.4) >= nerve(kind, 0.0, 0.4)
+    }
+}
+
+test "geese keep a breathing echelon without touching" {
+    let mut close = 99.0
+    let mut wide = 0.0
+    for k in 0usize..160usize {
+        let time = k.to_f32() * 1.37
+        let lead = skein(20.0, 0.0, time, 0usize)
+        let next = skein(20.0, 0.0, time, 1usize)
+        let gap = (lead.p - next.p).len()
+        close = min(close, gap)
+        wide = max(wide, gap)
+        for i in 1usize..7usize {
+            let goose = skein(20.0, 0.0, time, i)
+            assert dot(lead.p - goose.p, lead.front) > 0.5
+            for j in 0usize..i {
+                assert (goose.p - skein(20.0, 0.0, time, j).p).len() > 1.2
+            }
+        }
+    }
+    assert wide - close > 0.3 && wide < 5.0
+}
+
+test "minnows bolt from wading feet, keep to the water and gather again" {
+    let mut h = [-0.9; 148225]
+    let centre = vec3(4.0, -0.9, 4.0)
+    let mut f = Fish { p: vec3(4.2, -0.4, 4.1), v: vec3(0.0), yaw: 0.0, beat: 0.0, alarm: 0.0 }
+    let quiet = vec3(3.0, 0.0, 4.0)
+    for i in 0usize..120usize {
+        swim(mut f, h, 3usize, centre, quiet, false, i.to_f32() / 60.0, 1.0 / 60.0)
+    }
+    assert f.alarm == 0.0 && (f.p.xz - centre.xz).len() < 1.0
+    let before = (f.p.xz - quiet.xz).len()
+    swim(mut f, h, 3usize, centre, vec3(3.0, 3.4, 4.0), false, 2.0, 1.0 / 60.0)
+    assert f.alarm > 0.9 && f.v.len() > 2.5
+    for i in 0usize..40usize {
+        swim(mut f, h, 3usize, centre, quiet, false, 2.0 + i.to_f32() / 60.0, 1.0 / 60.0)
+        assert f.p.y > -0.9 && f.p.y < 0.0
+    }
+    assert (f.p.xz - quiet.xz).len() > before + 0.7
+    for i in 0usize..900usize {
+        swim(mut f, h, 3usize, centre, quiet, false, 3.0 + i.to_f32() / 60.0, 1.0 / 60.0)
+    }
+    assert (f.p.xz - centre.xz).len() < 1.2
+}

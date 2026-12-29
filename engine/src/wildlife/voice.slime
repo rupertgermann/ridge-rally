@@ -1,0 +1,423 @@
+//! What animals are heard to do: calls, footfalls and the small noises of
+//! eating and breathing.
+
+use anatomy.{STAG, HIND, CALF, WOLF, BOAR, BEAR, FOX, HARE, SPIDER}
+
+use cues.{
+    ROAR,
+    DEER_BARK,
+    BLEAT,
+    SNORT,
+    DEER_CRY,
+    DEER_GRUNT,
+    HOWL,
+    GROWL,
+    SNARL,
+    YELP,
+    WHINE,
+    WOOF,
+    PANT,
+    SQUEAL,
+    BOAR_ROAR,
+    BOAR_GRUNT,
+    TUSKS,
+    SNUFFLE,
+    BEAR_ROAR,
+    HUFF,
+    JAW_POP,
+    BEAR_MOAN,
+    FOX_SCREAM,
+    FOX_BARK,
+    FOX_YELP,
+    HARE_SCREAM,
+    THUMP,
+    HISS,
+    CHITTER,
+    SKITTER,
+    HOOF,
+    PAW,
+    RUSTLE,
+    BRANCH,
+    CHEW,
+    LAP,
+    BITE,
+    BLOW,
+    COLLAPSE,
+    LAST_BREATH,
+    SPLASH,
+    SHALLOWS,
+    ROCK,
+    SAND,
+    SNOW,
+    LITTER,
+    GRASS,
+    HERD,
+    EMITTERS,
+    weighed,
+}
+
+use motion.{GRAZE, DRINK, REST, ROOT, FEED}
+
+use sandbox.{Game, ground, biome}
+
+use crate.wildlife.being.{Animal, Mode, Wild, body, alive, heft, say, young}
+
+use crate.wildlife.compass.{between, roll}
+
+use crate.wildlife.terrain.{Land, cover, steepness}
+
+// Metres beyond which a sound is lost, so that quiet ones never crowd the
+// queue.
+fn earshot(id: i32) -> f32 {
+    match id {
+        HOWL | ROAR | BEAR_ROAR | FOX_SCREAM => 420.0,
+        DEER_BARK | SNORT | YELP | WOOF | FOX_BARK | SQUEAL | BOAR_ROAR | HARE_SCREAM | DEER_CRY => 170.0,
+        CHEW | LAP | SNUFFLE | CHITTER | PANT => 20.0,
+        HOOF | PAW | SKITTER => 46.0,
+        _ => 75.0,
+    }
+}
+
+fn mouth(w: Wild, i: usize) -> vec3 {
+    let a = w.animals[i]
+    let p = body(w, i)
+    a.p + vec3(a.dir.x * p.reach, p.height, a.dir.y * p.reach) * a.scale
+}
+
+// Seconds the longest take of a call goes on, or 0 for sounds that need no
+// breath.
+fn lasts(id: i32) -> f32 {
+    match id {
+        HOWL => 6.3,
+        ROAR => 5.2,
+        GROWL => 4.4,
+        LAST_BREATH => 3.6,
+        BEAR_ROAR => 3.3,
+        HARE_SCREAM => 2.9,
+        DEER_CRY | FOX_BARK => 2.5,
+        SNARL | HISS => 2.2,
+        SQUEAL | CHITTER => 2.0,
+        JAW_POP | BEAR_MOAN | BOAR_GRUNT => 1.8,
+        TUSKS | HUFF | BOAR_ROAR | DEER_GRUNT | WHINE => 1.55,
+        FOX_SCREAM => 1.3,
+        BLEAT | FOX_YELP => 0.85,
+        DEER_BARK | SNORT | YELP | WOOF | THUMP => 0.5,
+        _ => 0.0,
+    }
+}
+
+// What the engine has to know about a sound besides its size.
+fn manner(a: Animal, id: i32) -> f32 {
+    match id {
+        BLEAT => if a.mode == Mode.Calm {
+            0.0
+        } else {
+            1.0
+        },
+        CHEW => if a.act == FEED {
+            2.0
+        } else if a.act == REST {
+            1.0
+        } else {
+            0.0
+        },
+        LAP => match a.form {
+            STAG | HIND | CALF | BOAR => 1.0,
+            _ => 0.0,
+        },
+        _ => (a.seed % 97u32).to_f32(),
+    }
+}
+
+/// Let an animal be heard, if the player is near enough. It has one mouth:
+/// nothing but pain can break in on a call.
+pub fn utter(mut w: Wild, i: usize, id: i32, gain: f32) {
+    let a = w.animals[i]
+    let long = lasts(id)
+    if long > 0.0 {
+        if a.calling > 0.0 && id != cry(a.form) && id != LAST_BREATH {
+            return
+        }
+        w.animals[i].calling = long
+        w.animals[i].voice = if a.voice < 0.0 {
+            a.voice
+        } else {
+            max(a.voice, long + 0.4)
+        }
+    }
+    let at = mouth(w, i)
+    if (at - w.you.eye).len() < earshot(id) {
+        let size = if weighed(id) {
+            heft(w, i)
+        } else {
+            a.scale
+        }
+        say(mut w.calls, id, i.to_i32(), at, gain, size, manner(a, id))
+    }
+}
+
+/// Threaten for the whole pack. The others hold their breath, so that one
+/// voice at a time comes out of the dark.
+pub fn growl(mut w: Wild, i: usize, id: i32, gain: f32) {
+    utter(mut w, i, id, gain)
+    let band = w.bands[w.animals[i].band]
+    let mut luck = w.animals[i].luck
+    let hush = between(mut luck, 3.0, 5.2)
+    for j in band.first..band.first + band.size {
+        w.animals[j].voice = max(w.animals[j].voice, hush + between(mut luck, 0.0, 2.5))
+    }
+    w.animals[i].luck = luck
+}
+
+/// Warn the others, unless somebody just did. In a herd one more may answer,
+/// more often a hind, and the rest listen. Returns whether there was a call.
+pub fn caution(mut w: Wild, i: usize) -> bool {
+    let a = w.animals[i]
+    if a.voice != 0.0 {
+        return false
+    }
+    utter(mut w, i, warning(a.form), 1.0)
+    if young(a) {
+        return true
+    }
+    let band = w.bands[a.band]
+    let mut luck = a.luck
+    let mut keen = 0.55
+    let mut second = i
+    for j in band.first..band.first + band.size {
+        let other = w.animals[j]
+        if j == i || !alive(other) || young(other) {
+            continue
+        }
+        w.animals[j].voice = between(mut luck, 3.0, 8.0)
+        let will = roll(mut luck) * match other.form {
+            HIND => 1.0,
+            STAG => 0.7,
+            _ => 0.0,
+        }
+        if will > keen {
+            keen = will
+            second = j
+        }
+    }
+    w.animals[i].voice = between(mut luck, 3.0, 8.0)
+    if second != i {
+        w.animals[second].voice = -between(mut luck, 0.4, 1.5)
+    }
+    w.animals[i].luck = luck
+    true
+}
+
+/// A strike arrives: jaws close, or antlers, tusks or a paw hit home.
+pub fn connect(mut w: Wild, i: usize) {
+    let id = match w.animals[i].form {
+        STAG | BOAR | BEAR => BLOW,
+        _ => BITE,
+    }
+    utter(mut w, i, id, 1.0)
+}
+
+/// The whole weight of a body meets the ground, or the water if it is deep
+/// enough to break the fall.
+pub fn fall(mut w: Wild, g: Game, h: [f32], i: usize) {
+    let p = w.animals[i].p
+    if (p - w.you.eye).len() >= earshot(COLLAPSE) {
+        return
+    }
+    let size = heft(w, i)
+    if p.y < -0.2 {
+        say(mut w.calls, SPLASH, i.to_i32(), vec3(p.x, 0.0, p.z), 1.0, size, 0.0)
+    } else {
+        let surface = underfoot(w.land, g, h, p)
+        say(mut w.calls, COLLAPSE, i.to_i32(), p, 1.0, size, surface.to_f32())
+    }
+}
+
+/// The paw of a fishing bear hits the water in front of it.
+pub fn swat(mut w: Wild, i: usize) {
+    let a = w.animals[i]
+    let ahead = a.dir * (body(w, i).reach * a.scale)
+    let at = vec3(a.p.x + ahead.x, 0.0, a.p.z + ahead.y)
+    if (at - w.you.eye).len() < earshot(SPLASH) {
+        say(mut w.calls, SPLASH, i.to_i32(), at, 0.6, 1.3 * a.scale, 0.0)
+    }
+}
+
+/// The sound each kind warns the others with.
+pub fn warning(form: i32) -> i32 {
+    match form {
+        STAG | HIND => DEER_BARK,
+        CALF => BLEAT,
+        WOLF => WOOF,
+        BOAR => SNORT,
+        BEAR => HUFF,
+        FOX => FOX_BARK,
+        HARE => THUMP,
+        _ => HISS,
+    }
+}
+
+/// The sound each kind makes when it threatens.
+pub fn menace(form: i32) -> i32 {
+    match form {
+        STAG => ROAR,
+        WOLF => GROWL,
+        BOAR => BOAR_ROAR,
+        BEAR => BEAR_ROAR,
+        _ => HISS,
+    }
+}
+
+/// The sound each kind makes when it is hurt.
+pub fn cry(form: i32) -> i32 {
+    match form {
+        STAG | HIND | CALF => DEER_CRY,
+        WOLF => YELP,
+        BOAR => SQUEAL,
+        BEAR => BEAR_MOAN,
+        FOX => FOX_YELP,
+        HARE => HARE_SCREAM,
+        _ => CHITTER,
+    }
+}
+
+/// What the ground sounds like, in the numbering of the `cues` package.
+fn underfoot(land: Land, g: Game, h: [f32], p: vec3) -> i32 {
+    let y = ground(h, p.x, p.z)
+    if g.realm == 1 || p.y < y - 1.0 || steepness(h, p.xz) > 0.75 {
+        return ROCK
+    }
+    if y < 0.02 {
+        return SHALLOWS
+    }
+    if y < 0.55 {
+        return SAND
+    }
+    if g.realm == 2 {
+        return GRASS
+    }
+    if biome(p.xz + g.offset) == 2 {
+        return SNOW
+    }
+    if cover(land, p.xz) > 0.35 {
+        LITTER
+    } else {
+        GRASS
+    }
+}
+
+/// Turn the feet that landed during this step into sound.
+pub fn footfalls(mut w: Wild, g: Game, h: [f32], i: usize, fell: u32, feet: [vec3; 8]) {
+    let a = w.animals[i]
+    let far = (a.p - w.you.eye).len()
+    if fell == 0u32 || far > earshot(HOOF) {
+        return
+    }
+    let haste = min(1.0, a.speed / body(w, i).gallop)
+    if a.form == SPIDER {
+        // Claws set down slowly make next to no sound. A rush carries far.
+        if far < earshot(SKITTER) * haste {
+            say(mut w.calls, SKITTER, i.to_i32(), a.p, haste, a.scale, fell.count_ones().to_f32())
+        }
+        return
+    }
+    let gain = 0.3 + 0.7 * haste
+    // Hooves are measured against those of a stag.
+    let (id, size) = match a.form {
+        STAG | HIND | CALF | BOAR => (HOOF, 0.43 * heft(w, i)),
+        _ => (PAW, heft(w, i)),
+    }
+    for leg in 0usize..4usize {
+        if fell & 1u32 << leg.to_u32() != 0u32 {
+            let surface = underfoot(w.land, g, h, feet[leg])
+            say(mut w.calls, id, i.to_i32(), feet[leg], gain, size, surface.to_f32())
+            brush(mut w, i, feet[leg], surface, gain)
+        }
+    }
+}
+
+// Stems sweep past whoever pushes through them, dry leaves louder than
+// grass, and now and then a dead twig gives way under a heavy foot.
+fn brush(mut w: Wild, i: usize, foot: vec3, surface: i32, gain: f32) {
+    if surface != GRASS && surface != LITTER {
+        return
+    }
+    let a = w.animals[i]
+    let width = body(w, i).girth * a.scale
+    let size = heft(w, i)
+    let mut luck = a.luck
+    if roll(mut luck) < 0.3 {
+        let dry = if surface == LITTER {
+            1.0
+        } else {
+            0.5
+        }
+        say(mut w.calls, RUSTLE, i.to_i32(), foot, dry * gain, size, 0.0)
+    }
+    if surface == LITTER && roll(mut luck) < 0.2 * width * (0.5 + gain) {
+        say(mut w.calls, BRANCH, i.to_i32(), foot, min(1.0, 0.3 + 2.0 * width * gain), width, 0.0)
+    }
+    w.animals[i].luck = luck
+}
+
+/// Chewing, lapping, rooting and catching breath. A new bout begins when the
+/// last is over, and a call comes first.
+pub fn murmur(mut w: Wild, i: usize, dt: f32) {
+    w.animals[i].mouth -= dt
+    w.animals[i].calling = max(0.0, w.animals[i].calling - dt)
+    let a = w.animals[i]
+    if a.mouth > 0.0 || a.calling > 0.0 {
+        return
+    }
+    let mut luck = a.luck
+    let mut pause = 1.0
+    let own = pow(heft(w, i), 0.133)
+    if a.winded > 0.08 && a.form != SPIDER {
+        // Breath follows breath and calms down slowly.
+        utter(mut w, i, PANT, 0.35 + 0.65 * a.winded)
+        pause = 2.12 * pow(own, 1.5)
+    } else if a.act == REST && (a.form == STAG || a.form == HIND) {
+        // Every mouthful is chewed for most of a minute and swallowed. Then
+        // the next has to come up.
+        let turn = (w.clock + (a.seed % 53u32).to_f32()) % 53.0
+        if turn < 46.0 {
+            utter(mut w, i, CHEW, 1.0)
+            pause = 4.8 * own
+        }
+    } else if a.act == GRAZE || a.act == FEED {
+        utter(mut w, i, CHEW, 1.0)
+        pause = 3.1 * own + between(mut luck, 0.2, 1.2)
+    } else if a.act == DRINK {
+        utter(mut w, i, LAP, 1.0)
+        pause = between(mut luck, 0.2, 0.9) + if manner(a, LAP) > 0.0 {
+            4.4
+        } else {
+            2.4
+        }
+    } else if a.act == ROOT {
+        utter(mut w, i, SNUFFLE, 1.0)
+        pause = between(mut luck, 2.2, 4.0)
+    } else if a.form == SPIDER {
+        utter(mut w, i, CHITTER, 0.7)
+        pause = between(mut luck, 5.0, 16.0)
+    }
+    w.animals[i].luck = luck
+    w.animals[i].mouth = pause
+}
+
+/// Where every animal is and how hard it works, for the audio engine.
+pub fn stage(w: Wild, mut stage: [f32]) {
+    for i in 0usize..HERD {
+        let a = w.animals[i]
+        let at = if alive(a) {
+            vec4(mouth(w, i), min(1.0, max(a.winded, a.speed / body(w, i).gallop)))
+        } else {
+            vec4(a.p, 0.0)
+        }
+        let k = EMITTERS + i * 4usize
+        stage[k] = at.x
+        stage[k + 1usize] = at.y
+        stage[k + 2usize] = at.z
+        stage[k + 3usize] = at.w
+    }
+}

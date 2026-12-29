@@ -1,0 +1,427 @@
+//! Metric height field, nested mountain grids, and tileable material grain.
+
+use sandbox.{Tree, ground, Game, Block, climate}
+
+pub fn hash(key: u32) -> f32 {
+    let x = (key ^ key >> 16u32).wrapping_mul(0x7feb352du32)
+    let y = (x ^ x >> 15u32).wrapping_mul(0x846ca68bu32)
+    ((y ^ y >> 16u32) >> 8u32).to_f32() * 0.000000059604645
+}
+
+fn lattice(x: i32, z: i32, mask: u32) -> f32 {
+    let a = (x + 65536).to_u32() & mask
+    let b = (z + 65536).to_u32() & mask
+    hash(a.wrapping_mul(45721u32) ^ b.wrapping_mul(296791u32))
+}
+
+fn smooth(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn ramp(a: f32, b: f32, t: f32) -> f32 {
+    smooth(clamp((t - a) / (b - a), 0.0, 1.0))
+}
+
+fn noise(p: vec2, mask: u32) -> f32 {
+    let x = p.x.floor().trunc_i32()
+    let z = p.y.floor().trunc_i32()
+    let u = smooth(p.x - x.to_f32())
+    let v = smooth(p.y - z.to_f32())
+    let a = mix(lattice(x, z, mask), lattice(x + 1, z, mask), u)
+    let b = mix(lattice(x, z + 1, mask), lattice(x + 1, z + 1, mask), u)
+    mix(a, b, v)
+}
+
+pub fn field(p: vec2) -> f32 {
+    noise(p, 65535u32)
+}
+
+fn ridge_noise(p: vec2) -> f32 {
+    abs(field(p) - 0.5) * 2.0
+}
+
+// Intersect two flanks of an arête with its descending shoulder. Changing
+// the bearing of each shoulder gives the peaks distinct silhouettes.
+fn arete(q: vec2, bearing: vec2, peak: f32) -> f32 {
+    let spine = dot(q, bearing)
+    let flank = dot(q, vec2(-bearing.y, bearing.x))
+    peak - max(abs(flank) * 0.97 + abs(spine) * 0.21, abs(spine) * 0.53)
+}
+
+fn summits(p: vec2) -> f32 {
+    let warp = vec2(field(p * 0.005), field(p * 0.0067 + vec2(47.2))) - vec2(0.5)
+    let q = p + warp * 54.0
+    let valley = (q.x + q.y * 0.335) * ramp(0.0, 360.0, -q.y)
+    let pass = ramp(65.0, 281.0, abs(valley))
+    let uplift = 51.0 + field(q * 0.0021) * 103.0 + pass * 14.0
+    let horn = 305.0 - (305.0 - arete(q - vec2(-179.0, -627.0), vec2(0.52, 0.85), 305.0)) * 1.31
+    let ridge = arete(q - vec2(-303.0, -688.0), vec2(0.91, -0.41), 191.0)
+    let crag = arete(q - vec2(475.0, -647.0), vec2(-0.63, 0.78), 239.0)
+    let shoulder = arete(q - vec2(-531.0, -452.0), vec2(0.57, -0.82), 186.0)
+    let walls = max(max(horn, ridge), max(crag, shoulder))
+    let apron = ramp(268.0, 580.0, p.len())
+    let throat = ramp(285.0, 765.0, -p.y) * (1.0 - pass)
+    let base = max(walls, uplift - 73.0 * throat)
+    // Break long ridges into steep, successively narrower ribs of bedrock.
+    let mut v = vec2(q.x + q.y * 0.42, q.y - q.x * 0.35) * 0.0057
+    let mut amp = 58.0
+    let mut relief = 0.0
+    for i in 0usize..6usize {
+        let rib = 0.43 - ridge_noise(v)
+        relief += amp * rib
+        v = vec2(v.x * 1.89 - v.y * 0.94, v.y * 1.89 + v.x * 0.94) + vec2(27.16)
+        amp *= 0.51
+    }
+    let toe = 57.0 * field(p * 0.007) * ramp(228.0, 399.0, p.len())
+    max(0.0, (base + relief) * apron + toe * (1.0 - apron))
+}
+
+// Keep this original shoreline for the tree seed test and for measuring
+// the player's excavations in saves from before the mountain passes opened.
+fn basin(p: vec2) -> f32 {
+    let radius = p.len()
+    let distant = if radius > 180.0 {
+        summits(p)
+    } else {
+        0.0
+    }
+    if radius > 435.0 {
+        return distant
+    }
+    let w = p + vec2(31.41, 61.17)
+    let a = field(w * 0.018)
+    let b = field(w * 0.05)
+    let c = field(w * 0.123)
+    let d = field(w * 0.33)
+    let shore = ((p - vec2(3.0, -98.0)) * vec2(0.77, 1.0)).len() - 89.0
+    let bay = shore + (a - 0.5) * 24.0 + (b - 0.5) * 9.8 + (c - 0.5) * 2.4
+    let slope = ramp(15.0, 163.0, bay)
+    let shore_y = clamp(bay * 0.265, -15.0, 5.0) + (d - 0.5) * 0.44
+    let ridge_y = 5.0 + 20.0 * field(w * 0.0083) + (a - 0.5) * 14.0 + (b - 0.42) * 6.2 + (c - 0.5) * 2.0
+    let h = shore_y + slope * ridge_y
+    let bluff = 5.0 - (p - vec2(-48.0, -65.0)).len() * 0.245 + (b - 0.5) * 4.2
+    let point = 3.5 - (p - vec2(34.0, -54.0)).len() * 0.25 + (c - 0.5) * 1.45
+    let island = max(bluff, point) + (d - 0.5) * 0.5
+    let rolling = max(h, island)
+    // An open river terrace with a shelf sloping down to the jetty.
+    let meadow = 3.0 + p.y * 0.285 + 0.041 * p.x + (b - 0.5) * 1.12 + (d - 0.5) * 0.235
+    let overlook = mix(meadow, rolling, ramp(7.0, 30.0, radius))
+    let dock = abs(p.x + 6.0)
+    let shelf = mix(0.86 + (p.y + 7.0) * 0.235, overlook, ramp(1.3, 5.9, dock))
+    let local = mix(shelf, overlook, ramp(6.0, 14.0, abs(p.y + 10.0)))
+    local * (1.0 - ramp(268.0, 435.0, radius)) + distant
+}
+
+// Wind erodes successive beds at different rates, leaving a talus skirt,
+// a sheer wall of sandstone and a tougher, nearly level cap.
+fn mesa(p: vec2, radius: vec2, erosion: f32) -> f32 {
+    let q = p / radius
+    let wall = max(abs(q.x + q.y * 0.24), abs(q.y - q.x * 0.17))
+    let corner = max(abs(q.y * 0.56 + q.x * 0.79), abs(q.y * 0.83 - q.x * 0.55))
+    let d = max(wall, corner) + erosion
+    let skirt = 0.21 * ramp(1.87, 0.84, d) + 0.11 * ramp(1.1, 0.82, d)
+    skirt + 0.57 * ramp(0.83, 0.54, d) + 0.11 * ramp(0.58, 0.43, d)
+}
+
+fn tableland(p: vec2, soil: f32, gullies: f32) -> f32 {
+    let cuts = (gullies - 0.5) * 0.31 + (field(p * 0.203) - 0.5) * 0.16
+    let tower = mesa(p - vec2(107.0, -75.0), vec2(5.9, 9.6), cuts) * 21.0
+    let spur = mesa(p - vec2(112.0, -71.0), vec2(3.1, 4.7), cuts) * 13.7
+    let bluff = mesa(p - vec2(131.0, -88.0), vec2(11.4, 17.8), cuts) * 28.0
+    let ridge = mesa(p - vec2(107.0, -135.0), vec2(24.8, 19.4), cuts) * 39.0
+    let bench = mesa(p - vec2(188.0, -96.0), vec2(24.0, 45.0), cuts) * 33.0
+    let relief = max(max(tower, spur), max(max(bluff, ridge), bench))
+    let ledge = 3.8 * ramp(0.48, 0.68, soil) + 1.5 * ramp(0.7, 0.76, soil)
+    5.2 + 5.4 * soil + 1.24 * gullies + ledge + relief
+}
+
+fn snowfield(p: vec2, soil: f32, gullies: f32) -> f32 {
+    let q = p + vec2(gullies - 0.5, soil - 0.5) * 11.0
+    let horn = arete(q - vec2(-167.0, -185.0), vec2(0.87, 0.493), 64.0)
+    let spur = arete(q - vec2(-124.0, -170.0), vec2(0.57, -0.822), 41.0)
+    let ridge = arete(q - vec2(-222.0, -122.0), vec2(0.07, 0.998), 61.0)
+    let crest = max(max(horn, spur), ridge)
+    let snow = ridge_noise(p * 0.108) * 2.5 + ridge_noise(p * 0.044) * 6.7
+    let shelf = 12.5 * ramp(-137.0, -95.0, p.y)
+    8.0 + 10.2 * soil + 2.4 * gullies + shelf + max(0.0, crest + snow)
+}
+
+fn marsh(p: vec2, soil: f32, gullies: f32) -> f32 {
+    let creek = p.y - 53.0 - 4.1 * sin((p.x - 135.0) * 0.14) + (gullies - 0.5) * 3.2
+    let bend = p.x - 156.0 + 9.7 * sin(p.y * 0.082) + 3.8 * (soil - 0.5)
+    let bank = min(abs(creek) * 0.89, abs(bend))
+    let pool = ramp(0.26, 0.49, soil + 0.19 * (gullies - 0.5))
+    let rise = ramp(1.7, 8.4, bank) * pool
+    -0.71 + rise * (1.84 + 1.49 * soil) + gullies * 0.56
+}
+
+fn regional_height(p: vec2, base: f32) -> f32 {
+    let radius = p.len()
+    if radius >= 336.0 {
+        return base
+    }
+    let c = climate(p)
+    let west = max(0.0, -c.x)
+    let east = max(0.0, c.x)
+    let north = max(0.0, -c.y)
+    let fell = max(0.0, c.y) * (1.0 - abs(c.x))
+    if west + east + fell == 0.0 {
+        return base
+    }
+    let soil = field(p * 0.027 + vec2(23.84, 61.41))
+    let gullies = field(p * 0.087 + vec2(12.9, 87.72))
+    let detail = (field(p * 0.32) - 0.5) * 0.38
+    let mut y = base
+    if west > 0.0 {
+        let land = ramp(-0.6, 5.4, base)
+        let amber = 7.4 * soil + 2.3 * gullies - 1.83
+        let frost = snowfield(p, soil, gullies)
+        y += land * west * mix(amber, frost, north)
+        let knoll = ramp(12.1, 2.25, (p - vec2(-157.0, -107.0)).len())
+        y = mix(y, 41.6 + 0.83 * soil + detail, knoll)
+    }
+    if east > 0.0 {
+        let fen = marsh(p, soil, gullies)
+        let desert = tableland(p, soil, gullies)
+        y = mix(base, mix(fen, desert, north) + detail, east)
+    }
+    if fell > 0.0 {
+        let turf = 10.5 + 9.1 * soil + 1.5 * gullies + 8.6 * ramp(98.0, 148.0, p.y)
+        y = mix(y, turf + detail, fell)
+    }
+    mix(y, base, ramp(239.0, 336.0, radius))
+}
+
+pub fn height(p: vec2) -> f32 {
+    regional_height(p, basin(p))
+}
+
+/// Average colour of open ground, as `landscape` in shaders/src/lib.slime
+/// paints it.
+pub fn ground_color(p: vec2, y: f32) -> vec3 {
+    let c = climate(p)
+    let north = max(0.0, -c.y)
+    let meadow = mix(vec3(0.2, 0.165, 0.12), vec3(0.09, 0.085, 0.03), ramp(0.3, 1.1, y))
+    let pasture = mix(meadow, vec3(0.113, 0.17, 0.027), max(0.0, c.y) * (1.0 - abs(c.x)) * 0.84)
+    let side = if c.x < 0.0 {
+        let snow = mix(meadow, vec3(0.5, 0.56, 0.62), ramp(6.0, 27.0, y))
+        mix(vec3(0.17, 0.07, 0.02), snow, ramp(0.21, 0.86, north))
+    } else {
+        mix(vec3(0.06, 0.1, 0.028), vec3(0.5, 0.25, 0.09), north)
+    }
+    mix(pasture, side, abs(c.x))
+}
+
+fn grid_point(i: usize) -> vec2 {
+    vec2((i % 385usize).to_f32() - 192.0, (i / 385usize).to_f32() - 192.0)
+}
+
+// Protect the exact floor below each saved structure. A coarse grid lets
+// neighbouring hills meet that floor gradually without scanning every block
+// at each of the 148,225 terrain vertices.
+pub fn migrate_regions(mut g: Game, mut h: [f32]) {
+    let old_floor = ground(h, g.eye.x, g.eye.z)
+    let mut weight = [1.0; 2401]
+    for j in 0usize..g.count.to_usize() {
+        let b = g.blocks[j]
+        let p = (vec2(b.x.to_f32(), b.z.to_f32()) + vec2(192.5)) * 0.125
+        for k in 0usize..64usize {
+            let x = p.x.floor().trunc_i32() + (k % 8usize).to_i32() - 3
+            let z = p.y.floor().trunc_i32() + (k / 8usize).to_i32() - 3
+            if x < 0 || x > 48 || z < 0 || z > 48 {
+                continue
+            }
+            let i = (x + z * 49).to_usize()
+            let d = (vec2(x.to_f32(), z.to_f32()) - p).len()
+            weight[i] = min(weight[i], ramp(1.51, 3.8, d))
+        }
+    }
+    for i in 0usize..h.len() {
+        let p = grid_point(i)
+        let q = (p + vec2(192.0)) * 0.125
+        let x = min(47.0, q.x.floor())
+        let z = min(47.0, q.y.floor())
+        let k = (x + z * 49.0).trunc_i32().to_usize()
+        let a = mix(weight[k], weight[k + 1usize], q.x - x)
+        let b = mix(weight[k + 49usize], weight[k + 50usize], q.x - x)
+        let old = basin(p)
+        // Add only the regional change, retaining the depth of every dig.
+        h[i] += (regional_height(p, old) - old) * mix(a, b, q.y - z)
+    }
+    let floor = ground(h, g.eye.x, g.eye.z)
+    if g.flying {
+        g.eye.y = max(g.eye.y, floor + 1.68)
+    } else {
+        // The legacy format stores no swimming flag. Feet rest at the
+        // simulation's waterline in deep water, never on the lake bed.
+        g.eye.y += max(-1.18, floor) - max(-1.18, old_floor)
+    }
+}
+
+fn plant(mut trees: [Tree], mut count: usize, x: f32, z: f32, h: f32) {
+    let c = climate(vec2(x, z))
+    let north = max(0.0, -c.y)
+    let east = max(0.0, c.x)
+    let bloom = max(0.0, c.y) * (1.0 - abs(c.x))
+    let moisture = field(vec2(x, z) * 0.043 + vec2(62.3, 11.6))
+    let cedar = 1.09 + 0.28 * moisture
+    let juniper = 0.23 + 0.26 * moisture
+    let scale = mix(1.0, mix(cedar, juniper, north), east)
+    let growth = scale * (1.0 - bloom * (0.82 - 0.49 * moisture))
+    trees[count] = Tree { x: x, z: z, height: max(2.81, h * growth), cut: false }
+    count += 1usize
+}
+
+// Keep stable save indices, including the seeds that land in deep
+// water or against a near-vertical cliff after shaping the regions.
+pub fn establish_forest(heights: [f32], mut trees: [Tree]) {
+    for i in 0usize..trees.len() {
+        let t = trees[i]
+        let y = ground(heights, t.x, t.z)
+        let dx = ground(heights, t.x + 0.5, t.z) - ground(heights, t.x - 0.5, t.z)
+        let dz = ground(heights, t.x, t.z + 0.5) - ground(heights, t.x, t.z - 0.5)
+        if y < -0.09 || dx * dx + dz * dz > 1.38 {
+            trees[i].cut = true
+        }
+    }
+}
+
+pub fn populate(mut heights: [f32], mut trees: [Tree]) -> usize {
+    for i in 0usize..148225usize {
+        heights[i] = basin(grid_point(i))
+    }
+    let mut count = 0usize
+    plant(mut trees, mut count, -7.2, -6.0, 12.8)
+    plant(mut trees, mut count, 9.6, -9.4, 15.1)
+    plant(mut trees, mut count, 10.2, -6.2, 10.4)
+    plant(mut trees, mut count, 5.8, -4.3, 9.7)
+    plant(mut trees, mut count, -9.8, -4.9, 8.8)
+    plant(mut trees, mut count, -3.4, 3.9, 11.7)
+    for i in 0usize..6400usize {
+        let seed = i.to_u32() * 11u32
+        let x = ((i % 80usize).to_f32() + 0.12 + hash(seed + 1u32) * 0.76) * 4.74 - 189.6
+        let z = ((i / 80usize).to_f32() + 0.12 + hash(seed + 2u32) * 0.76) * 4.74 - 189.6
+        let p = vec2(x, z)
+        if p.len() < 14.0 || ground(heights, x, z) < 0.6 {
+            continue
+        }
+        let chance = field(p * 0.018 + vec2(223.0)) * 1.14 + 0.17
+        if hash(seed + 3u32) > chance {
+            continue
+        }
+        plant(mut trees, mut count, x, z, 3.9 + hash(seed + 4u32) * 13.7)
+        if count == trees.len() {
+            break
+        }
+    }
+    // Keep all 3,232 original tree positions and their save-file indices.
+    for i in 0usize..148225usize {
+        heights[i] = regional_height(grid_point(i), heights[i])
+    }
+    establish_forest(heights, mut trees[0usize..count])
+    count
+}
+
+fn set(mut g: Game, x: i32, y: i32, z: i32, k: i32) {
+    g.blocks[g.count.to_usize()] = Block { x: x, y: y, z: z, kind: k }
+    g.count += 1
+}
+
+pub fn pier(mut g: Game, h: [f32]) {
+    for i in 0usize..13usize {
+        let z = -8 - i.to_i32()
+        set(mut g, -7, 0, z, 3)
+        set(mut g, -6, 0, z, 3)
+        if i % 4usize != 0usize {
+            continue
+        }
+        for j in 0usize..2usize {
+            let x = -8 + j.to_i32() * 3
+            let mut y = ground(h, x.to_f32() + 0.5, z.to_f32() + 0.5).floor().trunc_i32()
+            while y <= 1 {
+                set(mut g, x, y, z, 2);
+                y += 1
+            }
+            if i == 12usize {
+                set(mut g, x, 2, z, 7)
+            }
+        }
+    }
+}
+
+fn byte(v: f32) -> u32 {
+    (clamp(v, 0.0, 1.0) * 255.0).trunc_i32().to_u32()
+}
+
+@export("grain")
+pub fn grain(mut data: [u32]) {
+    for i in 0usize..1048576usize {
+        let p = vec2((i % 1024usize).to_f32(), (i / 1024usize).to_f32()) * (1.0 / 1024.0)
+        let a = noise(p * 8.0, 7u32)
+        let b = noise(p * 16.0, 15u32)
+        let c = noise(p * 32.0, 31u32)
+        let d = noise(p * 64.0, 63u32)
+        let e = noise(p * 128.0, 127u32)
+        let f = noise(p * 256.0, 255u32)
+        let r = hash(i.to_u32() + 335u32)
+        let long = a * 0.46 + b * 0.25 + c * 0.14 + d * 0.08 + e * 0.04 + f * 0.03
+        let gravel = (d - 0.5) * 0.24 + e * 0.27 + f * 0.38 + r * 0.35
+        let ridge = 0.42 - abs(0.5 - c) * 0.79 + d * 0.33 + e * 0.19 + f * 0.14
+        data[i] = byte(long) | byte(gravel) << 8u32 | byte(ridge) << 16u32 | byte(r) << 24u32
+    }
+}
+
+// Analytic slope of the same periodic lattice used for the colour map.
+// Slopes filter towards a flat surface as the ripples recede.
+fn gradient(p: vec2, mask: u32) -> vec2 {
+    let x = p.x.floor().trunc_i32()
+    let y = p.y.floor().trunc_i32()
+    let u = p.x - x.to_f32()
+    let v = p.y - y.to_f32()
+    let a = lattice(x, y, mask)
+    let b = lattice(x + 1, y, mask)
+    let c = lattice(x, y + 1, mask)
+    let d = lattice(x + 1, y + 1, mask)
+    let dx = 6.0 * u * (1.0 - u) * mix(b - a, d - c, smooth(v))
+    let dy = 6.0 * v * (1.0 - v) * mix(c - a, d - b, smooth(u))
+    vec2(dx, dy)
+}
+
+// Joints in fractured stone and the mineral tone of the nearest facet.
+fn joints(p: vec2) -> vec2 {
+    let x = p.x.floor().trunc_i32()
+    let y = p.y.floor().trunc_i32()
+    let mut a = 9.0
+    let mut b = 9.0
+    let mut color = 0.0
+    for j in 0usize..9usize {
+        let u = x - 1 + (j % 3usize).to_i32()
+        let v = y - 1 + (j / 3usize).to_i32()
+        let key = ((u + 32).to_u32() & 31u32) + ((v + 32).to_u32() & 31u32) * 32u32
+        let r = vec2(hash(key + 1723u32), hash(key + 5101u32))
+        let d = vec2(u.to_f32(), v.to_f32()) + r * 0.92 + vec2(0.04) - p
+        let d2 = dot(d, d)
+        if d2 < a {
+            b = a
+            a = d2
+            color = hash(key + 31337u32)
+        } else {
+            b = min(b, d2)
+        }
+    }
+    vec2(sqrt(b) - sqrt(a), color)
+}
+
+@export("relief")
+pub fn relief(mut data: [u32]) {
+    for i in 0usize..1048576usize {
+        let p = vec2((i % 1024usize).to_f32(), (i / 1024usize).to_f32()) * (1.0 / 1024.0)
+        let q = vec2(p.x + p.y, p.y - p.x)
+        let a = gradient(p * 32.0, 31u32)
+        let b = gradient(q * 64.0, 63u32)
+        let c = gradient(p * 256.0, 255u32)
+        let normal = vec2(0.5) + a * 0.284 + vec2(b.x - b.y, b.x + b.y) * 0.142 + c * 0.105
+        let stone = joints(p * 32.0)
+        data[i] = byte(normal.x) | byte(normal.y) << 8u32 | byte(stone.x) << 16u32 | byte(stone.y) << 24u32
+    }
+}

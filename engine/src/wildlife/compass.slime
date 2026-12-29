@@ -1,0 +1,56 @@
+//! Directions on the map and the dice that every animal carries.
+
+pub fn unit(v: vec2, other: vec2) -> vec2 {
+    let n = v.len()
+    if n < 0.0001 {
+        other
+    } else {
+        v / n
+    }
+}
+
+/// Turn a direction. Positive angles turn an animal to its right.
+pub fn spun(v: vec2, angle: f32) -> vec2 {
+    let c = angle.cos()
+    let s = angle.sin()
+    vec2(v.x * c - v.y * s, v.x * s + v.y * c)
+}
+
+/// Angle from one direction to another, from -pi to pi.
+pub fn bend(from: vec2, to: vec2) -> f32 {
+    atan2(from.x * to.y - from.y * to.x, dot(from, to))
+}
+
+pub fn heading(angle: f32) -> vec2 {
+    vec2(angle.cos(), angle.sin())
+}
+
+/// Where a player with this yaw is facing.
+pub fn facing(yaw: f32) -> vec2 {
+    vec2(yaw.sin(), -yaw.cos())
+}
+
+pub fn roll(mut luck: u32) -> f32 {
+    luck = luck.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    (luck >> 8u32).to_f32() * 0.000000059604645
+}
+
+pub fn between(mut luck: u32, low: f32, high: f32) -> f32 {
+    mix(low, high, roll(mut luck))
+}
+
+test "a roll stays in range and moves on" {
+    let mut luck = 7u32
+    let mut last = -1.0
+    for i in 0usize..1000usize {
+        let r = roll(mut luck)
+        assert r >= 0.0 && r < 1.0 && r != last
+        last = r
+    }
+}
+
+test "bend undoes spun" {
+    let v = vec2(0.6, -0.8)
+    assert abs(bend(v, spun(v, 1.1)) - 1.1) < 0.0001
+    assert abs(bend(v, spun(v, -2.9)) + 2.9) < 0.0001
+}

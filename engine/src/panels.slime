@@ -1,0 +1,250 @@
+//! Shared input and drawing primitives for the in-game menus.
+
+use crate.paint.{rect, text, circle, line, WHITE, GOLD}
+
+pub const CRAFT: i32 = 11
+
+pub const PAUSE: i32 = 12
+
+pub const AUDIO: i32 = 13
+
+pub const RESUME: i32 = 14
+
+pub const FLIGHT: i32 = 15
+
+pub const FREE: i32 = 16
+
+pub const HOME: i32 = 17
+
+pub const TIME: i32 = 18
+
+pub const GUIDE: i32 = 19
+
+pub const SOUND: i32 = 20
+
+pub const MINE: i32 = 21
+
+pub const BUILD: i32 = 22
+
+pub const JUMP: i32 = 23
+
+pub const DOWN: i32 = 24
+
+pub const ATLAS: i32 = 25
+
+pub const BELT: i32 = 26
+
+pub const SNEAK: i32 = 29
+
+pub const SLOT: i32 = 30
+
+pub const SECTION: i32 = 50
+
+pub const TRAVEL: i32 = 60
+
+pub const RECIPE: i32 = 100
+
+pub const BATCH: i32 = 200
+
+pub const HARVEST: i32 = 100
+
+pub const STORE: i32 = 300
+
+pub const TAKE: i32 = 320
+
+pub const AMOUNT: i32 = 321
+
+pub const MUTED: i32 = 0xb9c4bc
+
+pub const BG: i32 = 0x13201e
+
+pub struct Hud {
+    pub page: i32,
+    pub muted: bool,
+    /// How far the game, the ambience and the animals are turned down.
+    pub cuts: [f32; 3],
+    /// The slider in hand.
+    pub held: i32,
+    pub hidden: bool,
+    pub touch: bool,
+    pub cursor: i32,
+    pub focus: i32,
+    pub command: i32,
+    pub pressed: bool,
+    pub tip: i32,
+    pub quantity: i32,
+    pub extra: i32,
+    pub extra_quantity: i32,
+    pub section: i32,
+    pub alternate: bool,
+    pub made: i32,
+    pub bulk: bool,
+    pub duration: f32,
+    pub joystick: vec2,
+    /// Crouching, set by a tap on the touch pad and kept until the next one.
+    pub stoop: bool,
+    pub w: f32,
+    pub h: f32,
+    pub x: f32,
+    pub y: f32,
+    pub hovered: i32,
+    pub dwell: f32,
+}
+
+pub fn hint(id: i32) -> str {
+    match id {
+        1 => "Out of stock",
+        2 => "Gather more materials",
+        3 => "Select a building material",
+        4 => "Find an open surface",
+        5 => "Building limit reached",
+        6 => "Bedrock",
+        7 => "Crafted",
+        8 => "Back at the overlook",
+        9 => "Move closer to the target",
+        10 => "Flight on",
+        11 => "Flight off",
+        12 => "Unlimited materials",
+        13 => "Using inventory",
+        14 => "Local save unavailable",
+        15 => "Both hands are busy swimming",
+        16 => "Morning",
+        17 => "Midday",
+        18 => "Sunset",
+        19 => "Night",
+        21 => "Sound on",
+        22 => "Sound off",
+        40 => "Stand within 5 m of a campfire",
+        41 => "Stand within 5 m of a workbench",
+        42 => "Already equipped",
+        43 => "Inventory full",
+        44 => "Empty the crate before breaking it",
+        45 => "Move closer to the crate",
+        46 => "This crate holds another material",
+        47 => "The crate is empty",
+        48 => "You have none of that material",
+        49 => "Crate full",
+        50 => "Stored in crate",
+        51 => "Returned to pack",
+        52 => "Production enabled",
+        53 => "Production paused",
+        54 => "Aim at a station",
+        55 => "Place a crate within 3 m",
+        56 => "Output crate linked",
+        57 => "Select a recipe",
+        66 => "Deepvault · Crystal caves",
+        67 => "The Veil · Drowned caldera",
+        68 => "Backcountry · Explore the wilds",
+        69 => "Crossed into a new region",
+        70 => "Rescued · Back at Lakeshore",
+        89 => "Need a board and granite",
+        90 => "Spear thrown",
+        91 => "Recovered a board",
+        92 => "Spear hit",
+        _ => "",
+    }
+}
+
+pub fn notify(mut p: Hud, id: i32) {
+    p.tip = id
+    p.duration = 1.72
+}
+
+pub fn over(p: Hud, x: f32, y: f32, w: f32, h: f32) -> bool {
+    p.x >= x && p.y >= y && p.x < x + w && p.y < y + h
+}
+
+pub fn hit(mut p: Hud, id: i32, x: f32, y: f32, w: f32, h: f32) -> bool {
+    if !over(p, x, y, w, h) {
+        return false
+    }
+    p.cursor = id
+    if p.pressed {
+        p.command = id
+    }
+    true
+}
+
+pub fn row(mut p: Hud, mut q: [f32], id: i32, index: i32, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let hot = hit(mut p, id, x, y, w, h)
+    let focus = index == p.focus
+    if focus && p.command == -1 {
+        p.command = id
+    }
+    let on = hot || focus
+    rect(mut q, x, y, w, h, 9.0, WHITE, if on {
+        0.15
+    } else {
+        0.068
+    }, 0.0)
+    if focus {
+        rect(mut q, x, y, w, h, 9.0, GOLD, 1.0, 1.6)
+    }
+    on
+}
+
+pub fn panel(mut p: Hud, mut q: [f32], width: f32, h: f32, title: str) -> vec4 {
+    let x = (p.w - width) * 0.5
+    let y = (p.h - h) * 0.5
+    let compact = h < 430.0
+    let deep = p.page == GUIDE || p.page == SOUND
+    rect(mut q, 0.0, 0.0, p.w, p.h, 0.0, 0x070f11, 0.43, 0.0)
+    rect(mut q, x, y, width, h, 19.0, BG, 0.966, 0.0)
+    rect(mut q, x, y, width, h, 19.0, WHITE, 0.21, 1.0)
+    if p.pressed && !over(p, x, y, width, h) {
+        p.command = RESUME
+    }
+    let top = y + if compact {
+        25.0
+    } else {
+        39.0
+    }
+    let inset = if compact || width < 340.0 {
+        13.0
+    } else {
+        23.0
+    }
+    let left = x + inset
+    let w = width - 2.0 * inset
+    text(mut q, left + 2.0, top, if compact {
+        21.0
+    } else {
+        24.0
+    }, 660, -1, WHITE, title)
+    let close = x + width - inset - 11.0
+    let over_close = hit(mut p, if deep {
+        PAUSE
+    } else {
+        RESUME
+    }, close - 21.0, top - 21.0, 42.0, 42.0)
+    if over_close {
+        circle(mut q, close, top, 16.0, 0.0, WHITE, 0.14)
+    }
+    line(mut q, close - 5.5, top - 5.5, close + 5.5, top + 5.5, 1.8, WHITE, 1.0)
+    line(mut q, close - 5.5, top + 5.5, close + 5.5, top - 5.5, 1.8, WHITE, 1.0)
+    vec4(left, top, w, y + h - inset)
+}
+
+pub fn navigate(mut p: Hud, keys: [f32], n: i32) {
+    if keys[137] > 0.0 || keys[168] > 0.0 {
+        p.focus = p.focus % n + 1
+    }
+    if keys[166] > 0.0 {
+        p.focus = if p.focus <= 1 {
+            n
+        } else {
+            p.focus - 1
+        }
+    }
+    if keys[141] > 0.0 && p.focus > 0 {
+        p.command = -1
+    }
+}
+
+pub fn slot(alternate: bool, index: i32) -> i32 {
+    if alternate && index > 1 && index < 7 {
+        index + 6
+    } else {
+        index
+    }
+}

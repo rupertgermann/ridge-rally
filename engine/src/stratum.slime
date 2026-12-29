@@ -1,0 +1,370 @@
+//! Subsurface galleries and the rock exposed by excavation. A matching
+//! piecewise-linear density field drives both the pick and the triangles.
+
+use sandbox.{Game, ground, arrive}
+
+use sandbox.volume.{GRID, extent, natural, sample, density, opening}
+
+use crate.mesh.{Mesh, face, vertex, dripstone}
+
+use crate.frontier.{seed}
+
+use crate.shaft.{marker}
+
+use crate.valley.{ramp, field, hash}
+
+// A strike reaches at most 1.73 m above its centre. Check the actual
+// terrain around the brush, since a cliff can be steep enough to daylight
+// a tunnel even when there is plenty of rock directly overhead.
+pub fn under_cover(h: [f32], hit: vec3) -> bool {
+    let origin = vec2(hit.x.floor(), hit.z.floor()) - vec2(1.0)
+    for i in 0usize..16usize {
+        let p = origin + vec2((i % 4usize).to_f32(), (i / 4usize).to_f32())
+        if ground(h, p.x, p.y) < hit.y + 4.0 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn burial(g: Game, h: [f32]) -> f32 {
+    if g.realm == 1 {
+        return 0.0
+    }
+    ramp(0.0, 4.75, ground(h, g.eye.x, g.eye.z) - g.eye.y)
+}
+
+// Dissolution follows the seams between large bodies of rock. The two
+// closest centres define a joint. Three nearly equal distances open it
+// into a chamber. Generate two rings of neighbours around this region so
+// both sides of a border use the same centres, even at extreme coordinates.
+fn formations(g: Game) -> [vec2; 144] {
+    let mut rocks = [vec2(0.0); 144]
+    for i in 0usize..144usize {
+        let x = (i % 12usize).to_i32() - 6
+        let z = (i / 12usize).to_i32() - 6
+        let a = g.region_x.wrapping_mul(8).wrapping_add(x)
+        let b = g.region_z.wrapping_mul(8).wrapping_add(z)
+        let u = (a & 65535).to_u32() | (a >> 16u32 & 65535).to_u32() << 16u32
+        let v = (b & 65535).to_u32() | (b >> 16u32 & 65535).to_u32() << 16u32
+        let k = u.wrapping_mul(0xb5297a4du32) ^ v.wrapping_mul(0x68e31da4u32)
+        let jitter = vec2(hash(k ^ 52459u32), hash(k ^ 35639u32)) - vec2(0.5)
+        rocks[i] = (vec2(x.to_f32(), z.to_f32()) + vec2(0.5)) * 48.0 + jitter * 34.0
+    }
+    rocks
+}
+
+fn gallery(p: vec2, seed: vec2, h: f32, rocks: [vec2]) -> vec2 {
+    let edge = ramp(0.0, 26.0, 192.0 - max(abs(p.x), abs(p.y)))
+    let site = p + seed
+    let rough = (field(site * 0.24) - 0.5) * edge
+    let fold = mix(0.5, field(site * 0.054), edge)
+    let warp = vec2(fold, field(site * 0.048 + vec2(72.4))) - vec2(0.5)
+    let bend = vec2(field(site * 0.015), field(site * 0.021 + vec2(93.1))) - vec2(0.5)
+    let q = p + (warp * 10.0 + bend * 18.0) * edge
+    let x = clamp((q.x / 48.0 + 0.5).floor() + 4.0, 0.0, 8.0).trunc_i32().to_usize()
+    let z = clamp((q.y / 48.0 + 0.5).floor() + 4.0, 0.0, 8.0).trunc_i32().to_usize()
+    let mut first = 50000.0
+    let mut second = 50000.0
+    let mut third = 50000.0
+    for j in 0usize..16usize {
+        let d = (q - rocks[(z + j / 4usize) * 12usize + x + j % 4usize]).len_sq()
+        third = min(third, max(second, d))
+        second = min(second, max(first, d))
+        first = min(first, d)
+    }
+    let near = sqrt(first)
+    let creep = mix(0.5, field(site * 0.019 + vec2(53.3)), edge)
+    let dome = 6.2 + creep * 8.0 - (sqrt(third) - near) * 0.79
+    let cut = 2.53 + fold * 2.78 - (sqrt(second) - near) * 0.53
+    let span = max(dome, cut) + rough * 2.28
+    if span < -0.35 {
+        return vec2(400.0, -400.0)
+    }
+    let wall = ramp(2.1, -0.4, span)
+    let bed = -22.5 + 4.4 * creep + 0.83 * fold + rough * 0.42
+    let roof = bed + 5.19 + 0.76 * max(0.0, dome) + rough * 3.1 + fold * 1.3
+    vec2(bed + wall * 2.3, min(h - 3.5, roof - wall * 3.15))
+}
+
+fn mine(p: vec2, entry: f32, natural: vec2) -> vec2 {
+    // The first stretch follows the sleepers. It bends north towards
+    // the mountain so there is enough rock overhead for the chamber.
+    let axis = vec2(5.0, -12.0).normalize()
+    let offset = p - marker()
+    let along = dot(offset, axis)
+    let across = dot(offset, vec2(axis.y, -axis.x))
+    let rough = field(p * 0.32 + vec2(21.1)) - 0.5
+    let curve = clamp((along - 4.0) * 0.064, 0.0, 1.0)
+    let center = curve * curve * 0.61
+    let distance = abs(across - center)
+    let room = (vec2(along, across) - vec2(32.0, 1.0)) * vec2(0.83, 1.0)
+    let gallery = 15.5 - room.len() + rough * 2.69
+    let passage = min(min(along + 0.51, 25.0 - along), 2.24 + curve * 1.12 - distance + rough * 0.54)
+    let span = max(passage, gallery)
+    let low = entry - 0.53 * clamp(along, 0.0, 23.0) - 0.24
+    if span < -0.46 {
+        if along < 13.0 && along > -3.0 && abs(across) < 4.0 {
+            return vec2(400.0, -400.0)
+        }
+        return natural
+    }
+    let chamber = ramp(0.0, 8.0, gallery) * ramp(16.0, 24.0, along)
+    let floor = low + chamber * (0.47 * rough + 0.85 * sin(across * 0.32))
+    let rim = ramp(1.45, -0.48, span) * ramp(0.0, 3.0, along) * ramp(1.0, 2.2, distance)
+    let roof = low + 4.6 + max(0.0, gallery) * 0.73 + rough * (1.2 + 3.8 * chamber)
+    if along > 23.0 && gallery > 0.0 && natural.y > floor && natural.x < roof && abs(natural.x - floor) < 4.0 {
+        return vec2(min(floor + rim * 1.5, natural.x), max(roof - rim * 2.0, natural.y))
+    }
+    vec2(floor + rim * 1.5, roof - rim * 2.0)
+}
+
+pub fn prepare(g: Game, mut h: [f32]) {
+    let k = seed(g)
+    let offset = vec2(hash(k), hash(k ^ 71291u32)) * 53.0
+    let first = g.region_x == 0 && g.region_z == 0 && g.realm == 0
+    let y = ground(h, marker().x, marker().y)
+    let rocks = formations(g)
+    let summit = marker() + vec2(5.0, -12.0).normalize() * 32.0
+    for i in 0usize..GRID {
+        let p = vec2((i % 385usize).to_f32(), (i / 385usize).to_f32()) - vec2(192.0)
+        let mut gap = if g.realm != 1 {
+            gallery(p, offset, h[i], rocks)
+        } else {
+            vec2(400.0, -400.0)
+        }
+        if first && gap.y > gap.x {
+            let rise = min(h[i] - gap.y - 3.5, (y + 6.7) * ramp(76.0, 17.0, (p - summit).len()) * ramp(0.0, 22.0, 192.0 - max(abs(p.x), abs(p.y))))
+            gap = gap + vec2(rise)
+        }
+        if first && (p - marker()).len_sq() < 3600.0 {
+            gap = mine(p, y, gap)
+        }
+        if first && gap.y > gap.x {
+            let r = (p - vec2(-137.0, -151.0)).len() + (field(p * 0.28) - 0.5) * 1.7
+            if r < 9.5 {
+                gap.x = mix(gap.x, 20.4 + field(p * 0.24) * 0.78, ramp(9.5, 5.45, r))
+            }
+        }
+        h[i + GRID] = gap.x
+        h[i + GRID * 2usize] = gap.y
+    }
+}
+
+pub fn descend(mut g: Game, h: [f32]) {
+    let p = marker() + vec2(5.0, -12.0).normalize() * 18.0
+    arrive(mut g, h, p)
+    let i = (p.y + 192.0).trunc_i32().to_usize() * 385usize + (p.x + 192.0).trunc_i32().to_usize()
+    let y = natural(h, i).x
+    g.eye.y = opening(g.cuts, h, vec3(p.x, y + 0.81, p.y)).x + 1.69
+    g.depth = ground(h, p.x, p.y) - g.eye.y
+    g.yaw = 0.39479
+    g.pitch = -0.102
+    g.rock_count = 0usize
+}
+
+fn perforated(g: Game, h: [f32], i: usize) -> bool {
+    extent(g.cuts, h, i).y > h[i] - 2.0
+}
+
+fn breach(g: Game, h: [f32], i: usize) -> bool {
+    perforated(g, h, i) || perforated(g, h, i + 1usize) || perforated(g, h, i + 385usize) || perforated(g, h, i + 386usize)
+}
+
+// Surface facets remain shared, except at the mouths of caves. There
+// the density mesh continues all the way to the original surface edge.
+pub fn surface(mut ids: [u32], g: Game, h: [f32]) -> i32 {
+    let mut write = 0usize
+    for j in 0usize..147456usize {
+        let i = j + j / 384usize
+        if !breach(g, h, i) {
+            if write != j * 6usize {
+                for k in 0usize..6usize {
+                    ids[write + k] = ids[j * 6usize + k]
+                }
+            }
+            write += 6usize
+        }
+    }
+    write.to_i32()
+}
+
+@copy
+struct Corner {
+    point: vec3,
+    gradient: vec3,
+    air: f32,
+    depth: f32,
+}
+
+fn corner(g: Game, h: [f32], i: usize, p: vec3, d: f32) -> Corner {
+    let y = p.y
+    let west = if i % 385usize == 0usize {
+        i
+    } else {
+        i - 1usize
+    }
+    let east = if i % 385usize == 384usize {
+        i
+    } else {
+        i + 1usize
+    }
+    let north = i.saturating_sub(385usize)
+    let south = min(i + 385usize, GRID - 1usize)
+    let n = vec3(sample(g.cuts, h, east, y) - sample(g.cuts, h, west, y), sample(g.cuts, h, i, y + 1.0) - sample(g.cuts, h, i, y - 1.0), sample(g.cuts, h, south, y) - sample(g.cuts, h, north, y))
+    Corner { point: p, gradient: n, air: d, depth: h[i] - y }
+}
+
+fn edge(mut v: [f32], mut m: Mesh, a: Corner, b: Corner) {
+    let t = a.air / (a.air - b.air)
+    let p = mix(a.point, b.point, t)
+    let n = mix(a.gradient, b.gradient, t)
+    let depth = mix(a.depth, b.depth, t)
+    let unit = if n.len_sq() > 0.00001 {
+        n.normalize()
+    } else {
+        (a.point - b.point).normalize()
+    }
+    let weight = clamp(0.714 + n.len() * 0.13, 0.68, 1.1)
+    let ore = ramp(0.64, 0.88, field(p.xz * 0.122 + vec2(p.y * 0.28)))
+    vertex(mut v, mut m, p, unit, vec4(53.0, weight, ramp(0.0, 4.75, depth), ore))
+}
+
+fn tetra(mut v: [f32], mut ids: [u32], mut m: Mesh, a: Corner, b: Corner, c: Corner, d: Corner) {
+    let points = [a, b, c, d]
+    let mut pos = [0usize; 4]
+    let mut neg = [0usize; 4]
+    let mut count = 0usize
+    for i in 0usize..4usize {
+        if points[i].air >= 0.0 {
+            pos[count] = i
+            count += 1usize
+        } else {
+            neg[i - count] = i
+        }
+    }
+    if count == 0usize || count == 4usize {
+        return
+    }
+    let first = m.vertex
+    if count == 3usize {
+        for i in 0usize..3usize {
+            edge(mut v, mut m, points[pos[i]], points[neg[0]])
+        }
+    } else if count == 1usize {
+        for i in 0usize..3usize {
+            edge(mut v, mut m, points[pos[0]], points[neg[i]])
+        }
+    } else {
+        for i in 0usize..4usize {
+            edge(mut v, mut m, points[pos[i / 2usize]], points[neg[i % 2usize]])
+        }
+        face(mut ids, mut m, first + 1usize, first + 3usize, first + 2usize)
+    }
+    face(mut ids, mut m, first, first + 1usize, first + 2usize)
+}
+
+fn prism(mut v: [f32], mut ids: [u32], mut m: Mesh, a: Corner, b: Corner, c: Corner, d: Corner, e: Corner, f: Corner) {
+    tetra(mut v, mut ids, mut m, a, b, c, f)
+    tetra(mut v, mut ids, mut m, a, b, e, f)
+    tetra(mut v, mut ids, mut m, a, d, e, f)
+}
+
+fn column(mut v: [f32], mut ids: [u32], mut m: Mesh, g: Game, h: [f32], i: usize, p: vec2, exposed: bool) {
+    let sites = [i, i + 1usize, i + 385usize, i + 386usize]
+    let mut low = 400.0
+    let mut high = -400.0
+    let mut ground_min = 400.0
+    let mut ground_max = -400.0
+    for k in 0usize..4usize {
+        let gap = extent(g.cuts, h, sites[k])
+        low = min(low, gap.x)
+        high = max(high, gap.y)
+        ground_min = min(ground_min, h[sites[k]])
+        ground_max = max(ground_max, h[sites[k]])
+    }
+    if low >= high {
+        return
+    }
+    if exposed {
+        high = max(high, ground_max)
+        low = min(low, ground_min)
+    }
+    let mut y = low.floor() - 1.0
+    // Fade the density back to rock at the far end of the visible
+    // underground mesh. No camera ray should see sky down a gallery.
+    let mut rim = vec4(0.0)
+    for k in 0usize..4usize {
+        let q = p + vec2((k % 2usize).to_f32(), (k / 2usize).to_f32())
+        rim[k] = min(48.0 - (q - g.eye.xz).len(), 191.97 - max(abs(q.x), abs(q.y)))
+    }
+    let mut bottom = vec4(0.0)
+    for k in 0usize..4usize {
+        bottom[k] = sample(g.cuts, h, sites[k], y)
+    }
+    while y <= high {
+        let mut top = vec4(0.0)
+        let mut smallest = 400.0
+        let mut largest = -400.0
+        for k in 0usize..4usize {
+            let air = sample(g.cuts, h, sites[k], y + 1.0)
+            let d = if !exposed && rim[k] < 1.0 {
+                min(air, rim[k])
+            } else {
+                air
+            }
+            smallest = min(smallest, min(bottom[k], d))
+            largest = max(largest, max(bottom[k], d))
+            top[k] = d
+        }
+        if smallest < 0.0 && largest >= 0.0 {
+            let a = vec3(p.x, y, p.y)
+            let b = a + vec3(1.0, 0.0, 0.0)
+            let c = a + vec3(0.0, 0.0, 1.0)
+            let d = a + vec3(1.0, 0.0, 1.0)
+            let up = vec3(0.0, 1.0, 0.0)
+            let aa = corner(g, h, i, a, bottom.x)
+            let bb = corner(g, h, i + 1usize, b, bottom.y)
+            let cc = corner(g, h, i + 385usize, c, bottom.z)
+            let dd = corner(g, h, i + 386usize, d, bottom.w)
+            let ee = corner(g, h, i, a + up, top.x)
+            let ff = corner(g, h, i + 1usize, b + up, top.y)
+            let gg = corner(g, h, i + 385usize, c + up, top.z)
+            let hh = corner(g, h, i + 386usize, d + up, top.w)
+            prism(mut v, mut ids, mut m, cc, aa, bb, gg, ee, ff)
+            prism(mut v, mut ids, mut m, cc, dd, bb, gg, hh, ff)
+        }
+        bottom = top
+        y += 1.0
+    }
+}
+
+pub fn mesh(mut v: [f32], mut ids: [u32], g: Game, h: [f32]) -> i32 {
+    let mut m = Mesh { vertex: 0usize, index: 0usize, offset: g.offset, realm: g.realm }
+    if g.realm != 1 {
+        for j in 0usize..147456usize {
+            let i = j + j / 384usize
+            let p = vec2((j % 384usize).to_f32(), (j / 384usize).to_f32()) - vec2(192.0)
+            let d = (g.eye.xz - p).len_sq()
+            let exposed = breach(g, h, i)
+            if !exposed && d > 2500.0 {
+                continue
+            }
+            if (m.vertex + 21000usize) * 10usize > v.len() || m.index + 30000usize > ids.len() {
+                break
+            }
+            column(mut v, mut ids, mut m, g, h, i, p, exposed)
+            let gap = natural(h, i)
+            if d < 1369.0 && gap.y - gap.x > 4.8 && gap.y < h[i] - 1.0 && hash(i.to_u32()) < 0.15 {
+                let key = i.to_u32() * 1743u32
+                let length = 0.47 + 0.31 * (gap.y - gap.x) * hash(key)
+                let pin = vec3(p.x, gap.y + 0.14, p.y)
+                if density(g.cuts, h, pin) <= 0.0 {
+                    dripstone(mut v, mut ids, mut m, pin, -length, 0.14 + length * 0.083, key)
+                }
+            }
+        }
+    }
+    v[v.len() - 1usize] = m.vertex.to_f32()
+    m.index.to_i32()
+}

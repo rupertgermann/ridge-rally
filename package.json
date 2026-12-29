@@ -1,0 +1,13 @@
+{
+  "name": "ridge-rally",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "build:engine": "node engine/compile.mjs && node build.mjs",
+    "test": "node --test rally/tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

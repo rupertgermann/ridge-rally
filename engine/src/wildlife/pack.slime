@@ -1,0 +1,422 @@
+//! Who eats whom. Wolves surround a herd before they run it down, a fox
+//! stalks a hare, and whatever is left feeds everyone who dares to come.
+
+use anatomy.{WOLF, BOAR, FOX}
+
+use cues.{BITE, SNARL, RAVEN}
+
+use motion.{STAND, WATCH, STALK, STRIKE, FEED}
+
+use crate.wildlife.being.{
+    Wild,
+    Moment,
+    Mode,
+    Errand,
+    NOBODY,
+    alive,
+    body,
+    busy,
+    halt,
+    keep,
+    leader,
+    perform,
+    say,
+    send,
+    strength,
+    young,
+}
+
+use crate.wildlife.compass.{between, heading, roll, spun, unit}
+
+use crate.wildlife.flesh.{flank, harm}
+
+use crate.wildlife.gait.{cramped, top_speed}
+
+use crate.wildlife.life.{set_out}
+
+use crate.wildlife.senses.{SURE}
+
+use crate.wildlife.species.{edible, standing, temper, wakefulness}
+
+use crate.wildlife.voice.{utter}
+
+// Metres a fox covers in the pounce that ends its stalk.
+const LEAP: f32 = 3.2
+
+// Seconds a chase lasts before the hunters run out of breath.
+const PURSUIT: f32 = 18.0
+
+/// Look for something to eat. Returns whether the band has found it.
+pub fn scheme(mut w: Wild, b: usize, m: Moment) -> bool {
+    let band = w.bands[b]
+    let a = w.animals[leader(w, b)]
+    let rank = standing(band.kind)
+    if rank == 0 || a.fright > SURE * 0.6 {
+        return false
+    }
+    let feast = carrion(w, b)
+    if feast != NOBODY && a.hunger > 0.25 {
+        let place = w.animals[feast.to_usize()].p.xz
+        w.bands[b].mark = feast
+        set_out(mut w, b, Errand.Feed, place, 200.0)
+        return true
+    }
+    if band.cowed > 0.0 || a.hunger < 0.5 || wakefulness(band.kind, m.hour) < 0.4 && a.hunger < 0.85 {
+        return false
+    }
+    let prey = quarry(w, b)
+    if prey == NOBODY {
+        return false
+    }
+    let place = w.animals[prey.to_usize()].p.xz
+    w.bands[b].mark = prey
+    set_out(mut w, b, Errand.Hunt, place, 95.0)
+    true
+}
+
+// The nearest carcass that nobody stronger is eating from.
+fn carrion(w: Wild, b: usize) -> i32 {
+    let a = w.animals[leader(w, b)]
+    let mut nearest = temper(a.form).scent
+    let mut found = NOBODY
+    for i in 0usize..w.animals.len() {
+        let c = w.animals[i]
+        let far = (c.p.xz - a.p.xz).len()
+        if c.form == 0 || c.health > 0.0 || c.meat < 1.0 || c.form == a.form || far > nearest {
+            continue
+        }
+        if (w.you.feet.xz - c.p.xz).len() > 12.0 && !held(w, i, a.form) {
+            nearest = far
+            found = i.to_i32()
+        }
+    }
+    found
+}
+
+fn held(w: Wild, carcass: usize, form: i32) -> bool {
+    for j in 0usize..w.animals.len() {
+        let o = w.animals[j]
+        if alive(o) && standing(o.form) > standing(form) && (o.p.xz - w.animals[carcass].p.xz).len() < 14.0 {
+            return true
+        }
+    }
+    false
+}
+
+// Hunters pick the young, the hurt and the near.
+fn quarry(w: Wild, b: usize) -> i32 {
+    let a = w.animals[leader(w, b)]
+    let mut best = 1000.0
+    let mut found = NOBODY
+    for j in 0usize..w.animals.len() {
+        let c = w.animals[j]
+        let far = (c.p.xz - a.p.xz).len()
+        if !alive(c) || !edible(a.form, c.form, young(c)) || far > temper(a.form).scent * 0.75 {
+            continue
+        }
+        let effort = far + 30.0 * c.health + if young(c) {
+            0.0
+        } else {
+            16.0 * c.scale
+        }
+        if effort < best {
+            best = effort
+            found = j.to_i32()
+        }
+    }
+    found
+}
+
+/// Keep a hunt or a meal together, and end it when there is nothing in it any
+/// more.
+pub fn lead(mut w: Wild, b: usize, dt: f32) {
+    let band = w.bands[b]
+    let mark = band.mark.to_usize()
+    let prey = w.animals[mark]
+    if band.errand == Errand.Feed {
+        let hungry = w.animals[leader(w, b)].hunger > 0.04
+        if prey.form == 0 || prey.meat < 0.5 || !hungry || held(w, mark, band.kind) {
+            w.bands[b].until = 0.0
+            w.bands[b].mark = NOBODY
+        }
+        return
+    }
+    if prey.form == 0 {
+        abandon(mut w, b)
+        return
+    }
+    if prey.health <= 0.0 {
+        w.bands[b].cowed = 260.0
+        set_out(mut w, b, Errand.Feed, prey.p.xz, 260.0)
+        return
+    }
+    let mut nearest = 1000.0
+    let mut ready = 0
+    for i in band.first..band.first + band.size {
+        let a = w.animals[i]
+        if !alive(a) || young(a) {
+            continue
+        }
+        let far = (prey.p.xz - a.p.xz).len()
+        nearest = min(nearest, far)
+        if far < 32.0 || a.pace <= 0.0 && far < 60.0 {
+            ready += 1
+        }
+    }
+    let close = if band.kind == FOX {
+        LEAP
+    } else {
+        24.0
+    }
+    if !band.chasing && (prey.mode == Mode.Flight || nearest < close || ready >= strength(w, b) && nearest < close + 9.0) {
+        w.bands[b].chasing = true
+        w.bands[b].spent = 0.0
+    }
+    if w.bands[b].chasing {
+        w.bands[b].spent += dt
+        w.bands[b].until = max(w.bands[b].until, 5.0)
+        if band.spent > PURSUIT || nearest > 70.0 {
+            abandon(mut w, b)
+        }
+    } else if band.until < 1.0 {
+        abandon(mut w, b)
+    }
+}
+
+// Better hungry than exhausted. They try again later.
+fn abandon(mut w: Wild, b: usize) {
+    let mut luck = w.bands[b].luck
+    w.bands[b].cowed = between(mut luck, 120.0, 240.0)
+    w.bands[b].luck = luck
+    w.bands[b].until = 0.0
+    w.bands[b].chasing = false
+    w.bands[b].mark = NOBODY
+}
+
+/// One hunter's part in the hunt.
+pub fn hunt(mut w: Wild, i: usize, arrived: bool, dt: f32) {
+    let a = w.animals[i]
+    if busy(a) {
+        return
+    }
+    let band = w.bands[a.band]
+    let mark = band.mark.to_usize()
+    let prey = w.animals[mark]
+    let gap = prey.p.xz - a.p.xz
+    let far = gap.len()
+    let p = body(w, i)
+    w.animals[i].look = prey.p + vec3(0.0, 0.8 * prey.scale, 0.0)
+    w.animals[i].heed = 1.0
+    if young(a) {
+        w.animals[i].until -= dt
+        return
+    }
+    if !band.chasing {
+        prowl(mut w, i, arrived, dt)
+        return
+    }
+    let t = temper(a.form)
+    // Jaws close a moment after the lunge begins, so it begins further out the
+    // faster the gap is closing.
+    let closing = max(0.0, dot(a.dir * a.speed - prey.dir * prey.speed, gap) / max(far, 0.1))
+    let bite = if a.form == FOX {
+        LEAP
+    } else {
+        t.reach * a.scale - 0.3 + closing * t.span * 0.4
+    }
+    if far < bite && dot(gap, a.dir) > 0.3 * far {
+        w.animals[i].mark = mark.to_i32()
+        perform(mut w.animals[i], STRIKE, t.span)
+        if a.form == FOX {
+            // High into the air and down on top of it.
+            w.animals[i].push = gap * 7.0
+        }
+        w.animals[i].pace = min(top_speed(a, p), max(prey.speed * 1.05, p.trot))
+        return
+    }
+    // Cut the corner. Those on the wings hold wide so that every turn of the
+    // prey runs into one of them.
+    let k = (i - band.first).to_f32()
+    let wing = if (i - band.first) % 2usize == 0usize {
+        1.0
+    } else {
+        -1.0
+    }
+    let lead = clamp(far / max(a.speed + 3.0, 6.0), 0.0, 1.6)
+    let aside = spun(prey.dir, 1.5708) * (wing * min(5.0, 1.4 * k) * clamp((far - 5.0) / 14.0, 0.0, 1.0))
+    let goal = prey.p.xz + prey.dir * (prey.speed * lead) + aside
+    w.animals[i].goal = goal
+    // A pack runs at a pace that lasts, and fast prey gets away unless one of
+    // them cuts it off. A fox gives all it has.
+    w.animals[i].pace = top_speed(a, p) * if a.form == FOX {
+        1.0
+    } else {
+        0.9
+    }
+    w.animals[i].near = -6.0
+    w.animals[i].hold = 0.0
+    keep(mut w.animals[i], STAND)
+    w.animals[i].until -= dt
+    if w.animals[i].until <= 0.0 {
+        w.animals[i].until = 0.7
+        w.animals[i].plan = true
+    } else if a.via != a.goal && w.animals[i].plan == false && far < 16.0 {
+        w.animals[i].via = goal
+    }
+    if a.via == a.goal {
+        w.animals[i].via = goal
+    }
+}
+
+// Take up a place around the herd, downwind if there is a choice, without
+// being noticed.
+fn prowl(mut w: Wild, i: usize, arrived: bool, dt: f32) {
+    let a = w.animals[i]
+    let band = w.bands[a.band]
+    let prey = w.animals[band.mark.to_usize()]
+    let gap = prey.p.xz - a.p.xz
+    let far = gap.len()
+    w.animals[i].until -= dt
+    if a.lost && leader(w, a.band) == i {
+        w.bands[a.band].until = 0.0
+    }
+    if arrived || a.lost {
+        halt(mut w.animals[i])
+        w.animals[i].face = gap / max(far, 0.1)
+        keep(mut w.animals[i], WATCH)
+    }
+    if w.animals[i].until > 0.0 {
+        return
+    }
+    w.animals[i].until = 2.2
+    let k = (i - band.first).to_i32()
+    let side = if k % 2 == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+    let from = unit(w.animals[leader(w, a.band)].p.xz - prey.p.xz, -a.dir)
+    let ring = if a.form == FOX {
+        1.5
+    } else {
+        24.0
+    }
+    let place = prey.p.xz + spun(from, side * 0.62 * ((k + 1) / 2).to_f32()) * ring
+    let p = body(w, i)
+    let hidden = far < ring + 26.0
+    // Creeping up on a herd that wanders off takes a longer stride than its own.
+    let pace = if hidden {
+        clamp(prey.speed + 0.8, p.walk * 1.15, p.trot)
+    } else {
+        p.trot
+    }
+    if (place - a.p.xz).len() > 3.0 {
+        send(mut w.animals[i], place, pace, 1.5, WATCH, 2.2)
+        keep(mut w.animals[i], if hidden {
+            STALK
+        } else {
+            STAND
+        })
+    }
+}
+
+/// The bite, thrust or kick of one animal reaches another.
+pub fn maul(mut w: Wild, i: usize) {
+    let a = w.animals[i]
+    let j = a.mark.to_usize()
+    let prey = w.animals[j]
+    let gap = prey.p.xz - a.p.xz
+    let far = gap.len()
+    if !alive(prey) || far > temper(a.form).reach * a.scale + 0.7 || dot(gap, a.dir) < 0.0 {
+        return
+    }
+    let line = unit(gap, a.dir)
+    let blow = vec3(line.x, 0.0, line.y)
+    let mut luck = a.luck
+    // Strong prey twists free of every other bite.
+    let slip = if a.form == FOX {
+        0.35
+    } else {
+        0.6 * prey.health
+    }
+    if roll(mut luck) < slip {
+        w.animals[i].luck = luck
+        w.animals[j].fright = SURE * 1.3
+        w.animals[j].threat = i.to_i32()
+        return
+    }
+    let force = temper(a.form).force * between(mut luck, 1.0, 2.0) * if a.form == FOX {
+        6.0
+    } else {
+        1.0
+    }
+    utter(mut w, i, BITE, 1.0)
+    let hide = flank(w, j) - blow * 0.2
+    harm(mut w, j, force, hide, blow, i.to_i32())
+    // Cornered prey kicks or gores back.
+    if alive(w.animals[j]) && prey.form <= BOAR && !young(prey) && roll(mut luck) < 0.22 {
+        let own = flank(w, i) + blow * 0.2
+        harm(mut w, i, temper(prey.form).force, own, -blow, j.to_i32())
+    }
+    w.animals[i].luck = luck
+}
+
+/// Eat from a carcass, and warn off whoever comes too near.
+pub fn feast(mut w: Wild, i: usize, arrived: bool, dt: f32) {
+    let a = w.animals[i]
+    let band = w.bands[a.band]
+    if busy(a) || band.mark == NOBODY {
+        return
+    }
+    let c = band.mark.to_usize()
+    let gap = w.animals[c].p.xz - a.p.xz
+    let far = gap.len()
+    let mut luck = a.luck
+    if arrived || a.lost {
+        halt(mut w.animals[i])
+    }
+    w.animals[i].until -= dt
+    if w.animals[i].until <= 0.0 && w.animals[i].pace <= 0.0 {
+        let share = (i - band.first).to_f32() / band.size.to_f32()
+        let ring = body(w, c).girth * w.animals[c].scale + body(w, i).reach * a.scale
+        let place = w.animals[c].p.xz + heading(0.6 + 6.2831853 * share) * ring
+        if (place - a.p.xz).len() > 1.0 && (far > ring + 0.35 || cramped(w, i)) {
+            let pace = if far > 14.0 {
+                body(w, i).trot
+            } else {
+                body(w, i).walk
+            }
+            send(mut w.animals[i], place, pace, 0.35, FEED, 0.0)
+        } else if roll(mut luck) < 0.16 {
+            keep(mut w.animals[i], WATCH)
+            w.animals[i].until = between(mut luck, 1.5, 3.0)
+            if a.form == WOLF && roll(mut luck) < 0.5 {
+                utter(mut w, i, SNARL, 0.6)
+            }
+        } else {
+            keep(mut w.animals[i], FEED)
+            w.animals[i].until = between(mut luck, 5.0, 12.0)
+        }
+        w.animals[i].luck = luck
+    }
+    if w.animals[i].act == FEED {
+        w.animals[i].face = gap / max(far, 0.1)
+        w.animals[i].hunger = max(0.0, a.hunger - 0.014 * dt)
+        w.animals[c].meat = max(0.0, w.animals[c].meat - 0.018 * a.scale * dt)
+    }
+}
+
+/// Ravens circle over a carcass by day and can be heard from afar.
+pub fn ravens(mut w: Wild, i: usize, m: Moment, dt: f32) {
+    w.animals[i].voice -= dt
+    if w.animals[i].voice > 0.0 {
+        return
+    }
+    let mut luck = w.animals[i].luck
+    let a = w.animals[i]
+    if a.clock > 20.0 && a.meat >= 1.0 && m.daylight > 0.5 && m.sky.storm < 0.4 && !w.you.buried {
+        say(mut w.calls, RAVEN, -1, a.p + vec3(between(mut luck, -7.0, 7.0), between(mut luck, 5.0, 12.0), between(mut luck, -7.0, 7.0)), 1.0, 1.0, 0.0)
+    }
+    w.animals[i].voice = between(mut luck, 14.0, 50.0)
+    w.animals[i].luck = luck
+}

@@ -1,0 +1,621 @@
+//! Feet that stay where they were put, and the legs that reach them. A foot
+//! is planted in the world, swings when its turn in the stride comes, or is
+//! held in the air by whatever the animal is doing.
+
+use anatomy.{Plan, LIMBS, GIRDLE, UPPER, LOWER, CANNON, FOOT, CHEST, PELVIS}
+
+use sandbox.{Game, ground}
+
+use crate.{Bone, Rig, turned, level}
+
+use crate.acts.{Limb, FREE}
+
+use crate.foothold.{foothold}
+
+use crate.frame.{pitch, yaw, hang, aim, joint, hinge, ease, follow, chase, ramp}
+
+pub const PLANTED: i32 = 0
+
+pub const SWINGING: i32 = 1
+
+pub const HELD: i32 = 2
+
+/// How quickly the joints of a leg give, in radians per second.
+const LIMBER: f32 = 34.0
+
+@copy
+pub struct Foot {
+    pub mode: i32,
+    /// Where the sole is, the slope it lies on and the way it points.
+    pub at: vec3,
+    pub up: vec3,
+    pub ahead: vec3,
+    /// A swing runs from one point to the next as `t` goes from 0 to 1, over
+    /// `share` of a stride. The trunk stood at `left` when it began.
+    pub from: vec3,
+    pub left: vec3,
+    pub to: vec3,
+    pub t: f32,
+    pub share: f32,
+    /// Time in the stride since this foot was due to land, in strides.
+    pub turn: f32,
+    /// How the joints give: pitch of the toes, extra bend at the knee and how
+    /// far a flat foot has peeled off the ground, and how fast they change.
+    pub bend: vec3,
+    pub bending: vec3,
+    /// Weight on the leg, 1 at the middle of a stride.
+    pub load: f32,
+    pub loading: f32,
+    pub drift: vec3,
+    /// How far from beneath its pivot the foot stands, last stood or is about
+    /// to, and the height it does so at.
+    pub away: vec3,
+    pub floor: f32,
+    /// Whether the leg is stretched past the point where the foot can stay.
+    pub taut: bool,
+}
+
+/// How far a leg has given up standing and the way it lies, easing from one
+/// act to the next.
+@copy
+pub struct Fold {
+    slack: f32,
+    slacking: f32,
+    lie: [vec3; 4],
+    lying: [vec3; 4],
+}
+
+/// Ease each leg's collapse or recovery and leave the rest to its foot.
+pub fn relax(mut r: Rig, goal: [Limb; 4], dt: f32) -> [Limb; 4] {
+    let mut limbs = goal
+    let e = ease(18.0, dt)
+    for k in 0usize..4usize {
+        let mut f = r.limb[k]
+        let folding = goal[k].slack > 0.0
+        for i in 0usize..4usize {
+            if folding && f.slack < 0.001 {
+                f.lie[i] = goal[k].lie[i]
+                f.lying[i] = vec3(0.0)
+            } else if folding {
+                // A link that has to point the other way swings past below.
+                let way = if dot(f.lie[i], goal[k].lie[i]) < -0.7 {
+                    vec3(0.0, -1.0, 0.0)
+                } else {
+                    goal[k].lie[i]
+                }
+                chase(e, mut f.lie[i], mut f.lying[i], way)
+            }
+        }
+        follow(e, mut f.slack, mut f.slacking, goal[k].slack)
+        limbs[k].slack = clamp(f.slack, 0.0, 1.0)
+        limbs[k].lie = f.lie
+        r.limb[k] = f
+    }
+    limbs
+}
+
+/// Height of the ground at a point, or `level` over a hole or a cliff.
+fn sole_height(g: Game, h: [f32], under: bool, p: vec2, level: f32) -> f32 {
+    let y = foothold(g, h, under, p)
+    if abs(y - level) < 1.6 {
+        y
+    } else {
+        level
+    }
+}
+
+/// The joint a leg swings from: the top of the blade or the hip.
+pub fn pivot(p: Plan, k: usize) -> vec3 {
+    p.joint[LIMBS + k * 5usize + if k < 2usize {
+        GIRDLE
+    } else {
+        UPPER
+    }]
+}
+
+/// How far ahead of the middle of the trunk a pair of legs feels the ground.
+pub fn girdle(p: Plan, k: usize, scale: f32) -> f32 {
+    0.5 * p.reach * scale * if k < 2usize {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// The way over the ground from beneath the pivot of a leg to a point.
+fn across(root: Bone, p: Plan, k: usize, scale: f32, at: vec3) -> vec3 {
+    (at - root.p - turned(root, pivot(p, k) * scale)) * vec3(1.0, 0.0, 1.0)
+}
+
+/// Swing of the shoulder blade or the haunch as a leg reaches along `line`
+/// from its top.
+pub fn shrug(p: Plan, k: usize, trunk: Bone, line: vec3) -> f32 {
+    let base = LIMBS + k * 5usize
+    let rest = p.joint[base + FOOT] - p.joint[base]
+    let swing = atan2(dot(line, trunk.x), max(-dot(line, trunk.y), 0.05)) - atan2(rest.x, -rest.y)
+    clamp(swing * if k < 2usize {
+        0.36
+    } else {
+        0.08
+    }, -0.42, 0.42)
+}
+
+/// Where a foot belongs beneath the trunk. Under way it works from a point
+/// nearer the pivot of its leg.
+fn home(root: Bone, p: Plan, k: usize, limb: Limb, track: f32, going: f32, scale: f32) -> vec3 {
+    let s = p.sole[k]
+    let x = mix(s.x, pivot(p, k).x, 0.6 * going) + limb.reach.x * p.height
+    let z = s.z * mix(1.0, track, going) + limb.reach.z * p.height
+    root.p + turned(root, vec3(x, 0.0, z) * scale)
+}
+
+fn touch(mut f: Foot, g: Game, h: [f32], under: bool, root: Bone) {
+    let w = 0.12
+    let level = f.at.y
+    let dx = ground(h, f.at.x + w, f.at.z) - ground(h, f.at.x - w, f.at.z)
+    let dz = ground(h, f.at.x, f.at.z + w) - ground(h, f.at.x, f.at.z - w)
+    f.up = if under {
+        root.y
+    } else {
+        vec3(-dx, 2.0 * w, -dz).normalize()
+    }
+    f.ahead = root.x
+    f.mode = PLANTED
+    f.at.y = sole_height(g, h, under, f.at.xz, level)
+}
+
+/// A foot at rest with its share of the weight on it.
+pub fn stood(at: vec3) -> Foot {
+    Foot {
+        mode: PLANTED,
+        at,
+        up: vec3(0.0, 1.0, 0.0),
+        ahead: vec3(1.0, 0.0, 0.0),
+        from: at,
+        left: at,
+        to: at,
+        t: 0.0,
+        share: 1.0,
+        turn: 0.0,
+        bend: vec3(0.0),
+        bending: vec3(0.0),
+        load: 0.6,
+        loading: 0.0,
+        drift: vec3(0.0),
+        away: vec3(0.0),
+        floor: at.y,
+        taut: false,
+    }
+}
+
+/// Stand every foot where it belongs, at once.
+pub fn plant(mut r: Rig, p: Plan, root: Bone, g: Game, h: [f32]) {
+    for k in 0usize..4usize {
+        let mut f = stood(home(root, p, k, FREE, 1.0, 0.0, r.scale))
+        touch(mut f, g, h, r.under, root)
+        r.foot[k] = f
+    }
+}
+
+/// The planted foot farthest from where it belongs, if any has strayed.
+fn straggler(r: Rig, p: Plan, root: Bone, limbs: [Limb; 4]) -> usize {
+    let mut worst = (0.05 + 0.03 / (1.0 + abs(r.turning))) * p.height * r.scale
+    let mut found = 4usize
+    let mut airborne = 0
+    for k in 0usize..4usize {
+        let f = r.foot[k]
+        if f.mode == SWINGING {
+            // A second foot may go once the first is on its way down.
+            if f.t < 0.6 {
+                return 4usize
+            }
+            airborne += 1
+        }
+        let stray = (f.at - home(root, p, k, limbs[k], 1.0, 0.0, r.scale)).xz.len()
+        if f.mode == PLANTED && stray > worst {
+            worst = stray
+            found = k
+        }
+    }
+    if airborne < 2 {
+        found
+    } else {
+        4usize
+    }
+}
+
+/// What every foot needs to know about the step the body is taking.
+@copy
+struct Stride {
+    root: Bone,
+    speed: f32,
+    heading: vec3,
+    leg: f32,
+    /// 0 standing, 1 properly under way.
+    going: f32,
+    /// How much of a stride goes by before the joints have followed.
+    lag: f32,
+    dt: f32,
+}
+
+/// How the joints of a standing leg give, and the weight it carries.
+fn bear(r: Rig, w: Stride, turn: f32) -> vec4 {
+    let u = clamp(turn / r.duty, 0.0, 1.0)
+    let weight = 4.0 * u * (1.0 - u)
+    let u = clamp((turn + w.lag) / r.duty, 0.0, 1.0)
+    let push = ramp(0.99, 0.95, turn)
+    // The pastern sinks as weight comes on and the heel leaves first.
+    let toe = 0.05 * weight / r.duty - 0.8 * ramp(0.72, 1.0, u) * push
+    vec4(vec3(toe, 0.0, ramp(0.5, 1.0, u) * push) * w.going, mix(0.6, weight, w.going))
+}
+
+/// Where the trunk is over the ground that carries a pair of legs.
+fn over(r: Rig, root: Bone, k: usize) -> vec3 {
+    vec3(root.p.x, if k < 2usize {
+        r.ground.x
+    } else {
+        r.ground.y
+    }, root.p.z)
+}
+
+/// Carry a foot forward, and set it down when its time comes. It travels with
+/// the trunk, whatever the ground does meanwhile, except that it is slow to
+/// leave the spot it stood on and early to match the one where it will stand.
+fn swing(mut f: Foot, r: Rig, p: Plan, w: Stride, k: usize, limb: Limb, g: Game, h: [f32]) -> vec4 {
+    let scale = r.scale
+    // Without a stride to keep time with, a step takes as long as it takes.
+    let rate = max(r.tempo / f.share, (1.0 - w.going) / (0.36 * w.leg.sqrt()))
+    let now = over(r, w.root, k)
+    let end = |t: f32| w.root.p + r.velocity * ((1.0 - t) / rate)
+    let under = |t: f32| level(r, h, (end(t) + w.root.x * girdle(p, k, scale)).xz)
+    // Over a drop it waits for the ground to come within reach.
+    let falling = if k < 2usize {
+        r.grounding.x
+    } else {
+        r.grounding.y
+    }
+    let left = (1.0 - f.t) / rate
+    let gap = now.y + min(falling, 0.0) * left - 4.9 * left * left - under(f.t)
+    f.t = min(f.t + rate * w.dt, if gap > 0.2 * w.leg {
+        max(f.t, 0.85)
+    } else {
+        1.0
+    })
+    let left = (1.0 - f.t) / rate
+    if f.t < 0.9 || w.speed < 0.1 {
+        // One that lands far out of time starts afresh.
+        let late = fract(f.turn + left * r.tempo + 0.5) - 0.5
+        let stance = clamp(0.5 * (r.duty - late * ramp(0.4, 0.15, abs(late))) * r.length, 0.0, 0.58 * w.leg)
+        let middle = Bone {
+            p: end(f.t) + w.heading * (stance * w.going),
+            ..yaw(w.root, r.turning * (left + stance / max(w.speed, 0.5))),
+        }
+        f.to = home(middle, p, k, limb, r.gait.track, w.going, scale)
+        f.to.y = sole_height(g, h, r.under, f.to.xz, under(f.t))
+    }
+    let rest = r.velocity * left + vec3(0.0, under(f.t) - now.y, 0.0)
+    if f.t > 0.4 {
+        f.away = across(w.root, p, k, scale, f.to - rest)
+        f.floor = f.to.y - rest.y
+    }
+    let brief = min(0.25, 0.35 * w.leg * rate / max(w.speed, 0.001))
+    let behind = f.from + (now - f.left) * (1.0 - exp(-f.t / brief))
+    let before = f.to - rest * (1.0 - exp((f.t - 1.0) / brief))
+    let rise = f.t + 0.25 * f.t * (1.0 - f.t)
+    let lift = w.leg * mix(0.06, r.gait.lift, w.going) + 0.012 * scale
+    f.at = mix(behind, before, ramp(0.0, 0.9, f.t)) + vec3(0.0, 4.0 * lift * rise * (1.0 - rise), 0.0)
+    f.ahead = w.root.x
+    f.up = w.root.y
+    let t = f.t + w.lag / f.share
+    let folded = ramp(0.0, 0.42, t) * ramp(1.05, 0.55, t) * mix(0.4, 1.0, w.going)
+    vec4(0.08 * ramp(0.8, 1.05, t) - folded * r.gait.flip, folded * r.gait.fold, ramp(1.05, 0.75, t), 0.0)
+}
+
+pub fn step(mut r: Rig, p: Plan, root: Bone, g: Game, h: [f32], limbs: [Limb; 4], haste: f32, dt: f32) {
+    let speed = r.velocity.len()
+    let w = Stride {
+        root,
+        speed,
+        heading: r.velocity / max(speed, 0.001),
+        leg: r.leg * r.scale,
+        going: ramp(0.1, 0.8, speed / p.walk),
+        lag: 2.0 * r.tempo / LIMBER,
+        dt,
+    }
+    let next = if speed < 0.15 * p.walk {
+        straggler(r, p, root, limbs)
+    } else {
+        4usize
+    }
+    let joints = ease(LIMBER, dt)
+    let weights = ease(16.0, dt)
+    let held = ease(haste, dt)
+    for k in 0usize..4usize {
+        let mut f = r.foot[k]
+        let limb = limbs[k]
+        let turn = fract(r.phase - r.gait.land[k])
+        let due = f.turn < r.duty && turn >= r.duty && speed > 0.05
+        f.turn = turn
+        let mut give = vec4(0.0)
+        if limb.slack > 0.98 {
+            // Lying down. The foot will be beneath the body when it rises.
+            f.mode = PLANTED
+            f.at = home(root, p, k, limb, 1.0, 0.0, r.scale)
+            f.at.y = sole_height(g, h, r.under, f.at.xz, root.p.y)
+        } else if limb.held {
+            f.mode = HELD
+            chase(held, mut f.at, mut f.drift, root.p + turned(root, (p.sole[k] + limb.reach * p.height) * r.scale))
+            f.up = root.y
+            f.ahead = root.x
+            give = vec4(limb.bend, 0.0)
+        } else if f.mode == PLANTED {
+            let lag = dot(home(root, p, k, limb, r.gait.track, w.going, r.scale) - f.at, w.heading)
+            if due || k == next || f.taut || lag > 0.64 * r.gait.sweep * w.leg {
+                f.mode = SWINGING
+                f.from = f.at
+                f.left = over(r, root, k)
+                // Land on time, or a stride later if time is too short.
+                f.share = if turn < 0.5 + 0.5 * r.duty {
+                    1.0 - turn
+                } else {
+                    2.0 - turn
+                }
+                f.t = if due {
+                    // Part of a frame ago, unless the gait changed under it.
+                    min((turn - r.duty) / (1.0 - r.duty) - r.tempo * dt / f.share, 0.0)
+                } else {
+                    0.0
+                }
+            } else {
+                f.away = across(root, p, k, r.scale, f.at)
+                f.floor = f.at.y
+                give = bear(r, w, turn) + vec4(limb.bend, 0.0)
+            }
+        } else if f.mode == HELD {
+            f.mode = SWINGING
+            f.from = f.at
+            f.left = over(r, root, k)
+            f.t = 0.0
+            f.share = 1.0 - r.duty
+            f.drift = vec3(0.0)
+        }
+        if f.mode == SWINGING {
+            give = swing(mut f, r, p, w, k, limb, g, h)
+            if f.t >= 1.0 {
+                f.at = f.to
+                touch(mut f, g, h, r.under, root)
+                r.fell |= 1u32 << k.to_u32()
+            }
+        }
+        chase(joints, mut f.bend, mut f.bending, give.xyz)
+        follow(weights, mut f.load, mut f.loading, give.w)
+        r.foot[k] = f
+    }
+}
+
+/// Length of a link as seen from the side, where all the bending is.
+fn span(v: vec3) -> f32 {
+    v.xy.len()
+}
+
+/// Angle inside the bend at `at`.
+fn corner(at: vec3, a: vec3, b: vec3) -> f32 {
+    let u = a - at
+    let v = b - at
+    atan2(abs(u.x * v.y - u.y * v.x), u.x * v.x + u.y * v.y)
+}
+
+/// The hock opens and closes with the stifle, as the tendons of the hind leg
+/// insist, so femur and metatarsus keep their angle to each other and act as
+/// one link of the leg. Its length, and its turn from the femur.
+fn coupled(a: f32, c: f32, lag: f32) -> vec2 {
+    let x = a + c * lag.cos()
+    let y = c * lag.sin()
+    vec2(sqrt(x * x + y * y), atan2(y, x))
+}
+
+/// The farthest a leg reaches from shoulder or hip to fetlock: never quite
+/// straight, or it would snap as it bent again.
+pub fn extent(p: Plan, k: usize) -> f32 {
+    let base = LIMBS + k * 5usize
+    let j = [p.joint[base + UPPER], p.joint[base + LOWER], p.joint[base + CANNON], p.joint[base + FOOT]]
+    let a = span(j[1] - j[0])
+    let b = span(j[2] - j[1])
+    let c = span(j[3] - j[2])
+    if k < 2usize {
+        0.99 * (a + b + c)
+    } else {
+        0.975 * (coupled(a, c, corner(j[2], j[1], j[3]) - corner(j[1], j[0], j[2])).x + b)
+    }
+}
+
+/// Turn a link so that its end stays on top of the ground. One that points
+/// straight down passes through on its way from one side to the other.
+fn rest_on(from: vec3, link: vec3, floor: f32) -> vec3 {
+    if from.y + link.y >= floor {
+        return link
+    }
+    let long = link.len()
+    let drop = clamp(floor - from.y, -long, 0.7 * long)
+    let out = vec3(link.x, 0.0, link.z)
+    let flat = max(out.len(), 0.001)
+    let over = out * (sqrt(long * long - drop * drop) / flat) + vec3(0.0, drop, 0.0)
+    (link + (over - link) * ramp(0.0, 0.4, flat / long)).normalize() * long
+}
+
+/// A direction as seen from a bone.
+fn seen(b: Bone, v: vec3) -> vec3 {
+    vec3(dot(v, b.x), dot(v, b.y), dot(v, b.z))
+}
+
+/// How far a link has swung forward from the way it lies at rest.
+fn bent(rest: vec3, now: vec3) -> f32 {
+    atan2(rest.x * now.y - rest.y * now.x, rest.x * now.x + rest.y * now.y)
+}
+
+/// Halfway through the bend of shoulder, elbow, wrist and fetlock. The joints
+/// of the hind leg bend the other way.
+const FOLDS: [f32; 4] = [0.0, 1.2, -1.4, 0.0]
+
+/// The angle nearest to `to` that points the same way as `a`.
+fn nearest(to: f32, a: f32) -> f32 {
+    to + (fract((a - to) / 6.2831855 + 0.5) - 0.5) * 6.2831855
+}
+
+/// Bend a leg so that its foot is where `step` put it.
+pub fn reach(mut r: Rig, p: Plan, k: usize, limb: Limb, h: [f32]) {
+    let base = LIMBS + k * 5usize
+    let fore = k < 2usize
+    let trunk = if fore {
+        CHEST
+    } else {
+        PELVIS
+    }
+    let j = [p.joint[base], p.joint[base + UPPER], p.joint[base + LOWER], p.joint[base + CANNON], p.joint[base + FOOT], p.sole[k]]
+    let s = r.scale
+    let f = r.foot[k]
+    let body = r.bone[trunk]
+    let flat = (f.ahead - f.up * dot(f.ahead, f.up)).normalize()
+    let ground = Bone { x: flat, y: f.up, z: cross(flat, f.up), p: f.at }
+    // It rolls over its heel and the tips of its toes.
+    let tip = vec3(p.tip, 0.0, 0.0)
+    let mut edge = if f.bend.x > 0.0 {
+        tip * -1.0
+    } else {
+        tip
+    }
+    let mut pivot = f.at + turned(ground, edge * s)
+    let mut foot = pitch(ground, f.bend.x)
+    let mut ankle = pivot + turned(foot, (j[4] - j[5] - edge) * s)
+    // The blade swings with the leg and slides up the ribs under weight.
+    let slide = if fore {
+        vec3(0.0, 0.05 * (f.load - 0.6) * p.height, 0.0)
+    } else {
+        vec3(0.0)
+    }
+    let mut girdle = hang(body, body, (j[0] - p.joint[trunk] + slide) * s)
+    girdle = pitch(girdle, (1.0 - limb.slack) * shrug(p, k, body, ankle - girdle.p))
+    let hip = girdle.p + turned(girdle, (j[1] - j[0]) * s)
+    let a = span(j[2] - j[1]) * s
+    let b = span(j[3] - j[2]) * s
+    let c = span(j[4] - j[3]) * s
+    // A leg stretched past its length comes up on its toes.
+    let most = extent(p, k) * s
+    r.foot[k].taut = false
+    if (ankle - hip).len() > most {
+        let arm = j[4] - j[5] - tip
+        let toes = span(arm) * s
+        edge = tip
+        pivot = f.at + turned(ground, tip * s)
+        ankle = joint(hip, pivot, most, toes, ankle - pivot)
+        foot = aim(ankle, arm, ankle - pivot, foot.z)
+        r.foot[k].taut = (pivot - hip).len() > most + 0.9 * toes
+    }
+    let sole = pivot - turned(foot, edge * s)
+    let toe = sole - ankle
+    let out = vec3(1.0, 1.0, if k % 2usize == 0usize {
+        -1.0
+    } else {
+        1.0
+    })
+    if limb.slack > 0.0 {
+        // One that gives way takes its foot along.
+        let mut lie = hip
+        for i in 0usize..3usize {
+            lie = lie + turned(body, (limb.lie[i] * out).normalize()) * ((j[i + 2usize] - j[i + 1usize]).len() * s)
+        }
+        ankle = mix(ankle, lie, limb.slack)
+    }
+    // It folds only so far, and passes beneath its pivot, not through it.
+    let line = ankle - hip
+    let near = 0.3 * most - line.len()
+    if near > 0.0 {
+        ankle = hip + (line - body.y * near).normalize() * (0.3 * most)
+    }
+    let far = (hip - ankle).len()
+    let up = (hip - ankle) / far
+    let side = (body.z - up * dot(body.z, up)).normalize()
+    let mut knee = hip
+    let mut hock = hip
+    if fore {
+        let u = j[3] - j[2]
+        let v = j[4] - j[3]
+        let fold = atan2(u.y * v.x - u.x * v.y, u.x * v.x + u.y * v.y) + f.bend.y
+        let open = sqrt(b * b + c * c + 2.0 * b * c * fold.cos())
+        // The elbow folds only so far. After that the wrist gives way.
+        let tight = 0.6 * a + sqrt(max(far * far - 0.64 * a * a, 0.0))
+        let short = clamp(min(open, tight), max(far * 1.001 - a, abs(b - c) * 1.01), b + c)
+        knee = hinge(hip, ankle, a, short, side * -1.0)
+        hock = hinge(knee, ankle, b, c, if tight < open {
+            side
+        } else {
+            side * sign(fold)
+        })
+    } else {
+        let link = coupled(a, c, corner(j[3], j[2], j[4]) - corner(j[2], j[1], j[3]))
+        let bent = acos(clamp((link.x * link.x + b * b - far * far) / (2.0 * link.x * b), -1.0, 1.0)) - link.y
+        hock = hinge(hip, ankle, sqrt(a * a + b * b - 2.0 * a * b * bent.cos()), c, side * -1.0)
+        knee = hinge(hip, hock, a, b, side)
+    }
+    let heel = j[3] - j[4]
+    if -heel.x > 0.6 * heel.len() {
+        // Bears and hares stand on the whole foot and peel it off the ground
+        // from the heel.
+        let sole = turned(ground, heel).normalize() * c
+        hock = ankle + mix(sole, hock - ankle, clamp(f.bend.z, 0.0, 1.0)).normalize() * c
+        let open = (hock - hip).len()
+        let near = clamp(open, abs(a - b) * 1.05, (a + b) * 0.995)
+        if near != open {
+            hock = joint(hip, ankle, near, c, hock - ankle)
+        }
+        knee = hinge(hip, hock, a, b, if fore {
+            side * -1.0
+        } else {
+            side
+        })
+    }
+    // Joints stand a little outside or inside the straight line of the leg.
+    let depth = j[1].y - j[4].y
+    let aside = |i: usize| side * ((j[i].z - mix(j[1].z, j[4].z, (j[1].y - j[i].y) / depth)) * s)
+    knee = knee + aside(2usize)
+    hock = hock + aside(3usize)
+    // Stepping aside stretched the links. Draw them back in from the foot.
+    for i in 0..2 {
+        hock = ankle + (hock - ankle).normalize() * ((j[4] - j[3]).len() * s)
+        knee = hock + (knee - hock).normalize() * ((j[3] - j[2]).len() * s)
+        knee = hip + (knee - hip).normalize() * ((j[2] - j[1]).len() * s)
+        hock = knee + (hock - knee).normalize() * ((j[3] - j[2]).len() * s)
+    }
+    let link = [knee - hip, hock - knee, ankle - hock, toe]
+    r.bone[base] = girdle
+    let mut at = hip
+    let mut turn = vec2(0.0)
+    for i in 0usize..4usize {
+        let bone = j[i + 2usize] - j[i + 1usize]
+        let mut way = link[i]
+        if limb.slack > 0.0 {
+            // A dead leg droops as well.
+            let lie = (turned(body, limb.lie[i] * out).normalize() - vec3(0.0, 0.35 * r.pose.limp, 0.0)).normalize()
+            // Between the two poses every joint goes the way it bends.
+            let stand = seen(body, way.normalize())
+            let drop = seen(body, lie)
+            let fold = if fore {
+                FOLDS[i]
+            } else {
+                -FOLDS[i]
+            }
+            turn.x = nearest(turn.x + fold, bent(bone, stand))
+            turn.y = nearest(turn.y + fold, bent(bone, drop))
+            let aside = mix(stand.z, drop.z, limb.slack)
+            let along = bone.xy.normalize() * sqrt(1.0 - aside * aside)
+            way = turned(pitch(body, mix(turn.x, turn.y, limb.slack)), vec3(along.x, along.y, aside)) * (bone.len() * s)
+            // The ground takes it over as it stops standing.
+            let floor = level(r, h, (at + way).xz) + 0.02 * p.height * s
+            way = rest_on(at, way, floor - (1.0 - ramp(0.0, 0.3, limb.slack)) * r.leg * s)
+        }
+        let now = aim(at, bone, way, side)
+        r.bone[base + i + 1usize] = now
+        at = at + turned(now, bone * s)
+    }
+    r.feet[k] = at + f.at - sole
+}

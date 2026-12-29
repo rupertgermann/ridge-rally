@@ -1,0 +1,389 @@
+//! Which gait suits a speed, when each foot lands within the stride and what
+//! the trunk does meanwhile. The stride advances with ground covered, never
+//! with time, so a foot always has somewhere to be.
+
+use anatomy.{Plan, plan, STAG, HIND, CALF, WOLF, BOAR, BEAR, FOX, HARE, LIMBS}
+
+pub const WALK: i32 = 0
+
+pub const TROT: i32 = 1
+
+pub const GALLOP: i32 = 2
+
+/// The stiff-legged bounce of an alarmed deer, all four feet together.
+pub const STOT: i32 = 3
+
+const GRAVITY: f32 = 9.81
+
+@copy
+pub struct Gait {
+    /// Fraction of a stride at which each foot lands: fore left, fore right,
+    /// hind left, hind right.
+    pub land: vec4,
+    /// Length of the stride next to that of an ordinary animal this size.
+    pub stride: f32,
+    /// Ground covered while a foot is planted, in leg lengths.
+    pub sweep: f32,
+    /// How each girdle rides over its legs, as a share of what free fall
+    /// allows: once a stride for legs that land together, twice for legs that
+    /// alternate. Positive vaults over the stiff leg, negative bounces on it.
+    pub once: f32,
+    pub twice: f32,
+    /// Spine flexion as the hind legs reach forward, in radians.
+    pub flex: f32,
+    /// Dip of each girdle toward its swinging leg, and how far it slides
+    /// over the standing one, in leg lengths.
+    pub roll: f32,
+    pub sway: f32,
+    /// Turn of the pelvis with the advancing leg.
+    pub twist: f32,
+    /// Height of a swinging foot in leg lengths, how sharply the knee folds
+    /// and how far the hoof flips back.
+    pub lift: f32,
+    pub fold: f32,
+    pub flip: f32,
+    /// Width of the track next to that of the standing animal.
+    pub track: f32,
+    /// Nod of the head with the forelegs.
+    pub nod: f32,
+    /// How far the trunk rises from a crouch at speed, in leg lengths.
+    pub rise: f32,
+}
+
+fn walk(form: i32) -> Gait {
+    let base = Gait {
+        land: vec4(0.22, 0.72, 0.0, 0.5),
+        stride: 1.0,
+        sweep: 0.8,
+        once: 0.0,
+        twice: 0.25,
+        flex: 0.0,
+        roll: 0.045,
+        sway: 0.012,
+        twist: 0.05,
+        lift: 0.1,
+        fold: 0.95,
+        flip: 0.9,
+        track: 0.8,
+        nod: 0.06,
+        rise: 0.0,
+    }
+    match form {
+        // Both legs of a side swing nearly together, so the bear rolls.
+        BEAR => Gait {
+            land: vec4(0.12, 0.62, 0.0, 0.5),
+            stride: 1.05,
+            roll: 0.1,
+            sway: 0.035,
+            twist: 0.09,
+            lift: 0.085,
+            flip: 0.5,
+            track: 0.75,
+            nod: 0.05,
+            ..base,
+        },
+        BOAR => Gait { stride: 0.86, roll: 0.035, lift: 0.075, nod: 0.03, ..base },
+        WOLF => Gait {
+            sweep: 0.96,
+            roll: 0.04,
+            lift: 0.085,
+            flip: 0.8,
+            track: 0.5,
+            nod: 0.035,
+            ..base,
+        },
+        FOX => Gait {
+            sweep: 0.92,
+            roll: 0.035,
+            lift: 0.09,
+            flip: 0.8,
+            track: 0.3,
+            nod: 0.03,
+            ..base,
+        },
+        _ => base,
+    }
+}
+
+fn trot(form: i32) -> Gait {
+    let base = Gait {
+        land: vec4(0.5, 1.0, 0.0, 0.5),
+        stride: 0.94,
+        sweep: 0.8,
+        once: 0.0,
+        twice: -0.75,
+        flex: 0.0,
+        roll: 0.03,
+        sway: 0.004,
+        twist: 0.045,
+        lift: 0.17,
+        fold: 1.45,
+        flip: 1.3,
+        track: 0.5,
+        nod: 0.012,
+        rise: 0.0,
+    }
+    match form {
+        // Bears do not trot. They hurry the walk until it is a running amble.
+        BEAR => Gait {
+            land: vec4(0.17, 0.67, 0.0, 0.5),
+            sweep: 0.98,
+            twice: -0.3,
+            roll: 0.085,
+            sway: 0.03,
+            twist: 0.1,
+            lift: 0.12,
+            fold: 1.1,
+            flip: 0.7,
+            track: 0.7,
+            nod: 0.05,
+            ..base,
+        },
+        BOAR => Gait {
+            stride: 0.8,
+            sweep: 0.75,
+            twice: -0.6,
+            roll: 0.02,
+            lift: 0.12,
+            fold: 1.1,
+            ..base,
+        },
+        WOLF => Gait { twice: -0.55, lift: 0.12, fold: 1.2, flip: 1.1, track: 0.22, ..base },
+        FOX => Gait { twice: -0.55, lift: 0.12, fold: 1.2, flip: 1.1, track: 0.12, ..base },
+        // An unhurried hare hops: the hind feet push off as one and come down
+        // behind the forefeet, which step one after the other.
+        HARE => Gait {
+            land: vec4(0.4, 0.56, 0.0, 0.025),
+            stride: 1.0,
+            sweep: 0.62,
+            once: -0.4,
+            twice: 0.0,
+            flex: 0.3,
+            roll: 0.0,
+            sway: 0.0,
+            twist: 0.0,
+            lift: 0.12,
+            track: 0.9,
+            nod: 0.04,
+            ..base,
+        },
+        _ => base,
+    }
+}
+
+fn gallop(form: i32) -> Gait {
+    // Transverse: the forefeet land on the same side first as the hind feet.
+    let base = Gait {
+        land: vec4(0.44, 0.58, 0.0, 0.12),
+        stride: 1.0,
+        sweep: 1.05,
+        once: -0.6,
+        twice: 0.0,
+        flex: 0.3,
+        roll: 0.03,
+        sway: 0.0,
+        twist: 0.05,
+        lift: 0.3,
+        fold: 1.8,
+        flip: 1.5,
+        track: 0.6,
+        nod: 0.1,
+        rise: 0.0,
+    }
+    match form {
+        // Rotary: the lead passes round the body, with a second flight as the
+        // back opens.
+        WOLF => Gait {
+            land: vec4(0.58, 0.45, 0.0, 0.11),
+            flex: 0.42,
+            lift: 0.26,
+            track: 0.5,
+            ..base,
+        },
+        FOX => Gait { land: vec4(0.59, 0.46, 0.0, 0.1), flex: 0.5, lift: 0.28, track: 0.45, ..base },
+        BOAR => Gait {
+            land: vec4(0.4, 0.53, 0.0, 0.13),
+            stride: 0.88,
+            once: -0.5,
+            flex: 0.18,
+            lift: 0.22,
+            fold: 1.4,
+            nod: 0.05,
+            ..base,
+        },
+        BEAR => Gait {
+            land: vec4(0.38, 0.54, 0.0, 0.14),
+            stride: 0.92,
+            once: -0.6,
+            flex: 0.3,
+            roll: 0.05,
+            lift: 0.24,
+            fold: 1.4,
+            flip: 0.9,
+            track: 0.75,
+            nod: 0.12,
+            ..base,
+        },
+        // Half-bound: the hind feet strike as one, well ahead of where the
+        // forefeet stood.
+        HARE => Gait {
+            land: vec4(0.42, 0.54, 0.0, 0.025),
+            sweep: 0.88,
+            once: -0.55,
+            flex: 0.75,
+            roll: 0.0,
+            twist: 0.0,
+            lift: 0.16,
+            track: 0.9,
+            nod: 0.04,
+            rise: 0.22,
+            ..base,
+        },
+        _ => base,
+    }
+}
+
+const BOUNCE: Gait = Gait {
+    land: vec4(0.5, 0.52, 0.46, 0.48),
+    stride: 1.3,
+    sweep: 0.6,
+    once: -2.4,
+    twice: 0.0,
+    flex: 0.0,
+    roll: 0.0,
+    sway: 0.0,
+    twist: 0.0,
+    lift: 0.36,
+    fold: 0.5,
+    flip: 0.7,
+    track: 0.7,
+    nod: 0.03,
+    rise: 0.2,
+}
+
+pub fn gait(form: i32, pace: i32) -> Gait {
+    match pace {
+        WALK => walk(form),
+        TROT => trot(form),
+        STOT => BOUNCE,
+        _ => gallop(form),
+    }
+}
+
+/// Animals change gait at a lower speed on the way down than on the way up.
+pub fn choose(form: i32, now: i32, p: Plan, speed: f32, fear: f32) -> i32 {
+    let hold = |pace: i32| if now >= pace {
+        0.85
+    } else {
+        1.0
+    }
+    // A hare never walks.
+    if form != HARE && speed < mix(p.walk, p.trot, 0.5) * hold(TROT) {
+        return WALK
+    }
+    let deer = form == STAG || form == HIND || form == CALF
+    if deer && fear > 0.7 * hold(STOT) && speed < mix(p.trot, p.gallop, 0.6) / hold(STOT) {
+        return STOT
+    }
+    if speed < mix(p.trot, p.gallop, 0.3) * hold(GALLOP) {
+        TROT
+    } else {
+        GALLOP
+    }
+}
+
+pub fn turn_into(mut now: Gait, goal: Gait, share: f32) {
+    comptime for f in Gait.fields {
+        now.(f) = now.(f) + (goal.(f) - now.(f)) * share
+    }
+}
+
+/// How long the hind leg is when the animal stands at ease. It sets the
+/// length and tempo of every stride.
+pub fn leg(p: Plan) -> f32 {
+    let j = LIMBS + 10usize
+    let mut long = (p.sole[2] - p.joint[j + 4usize]).len()
+    for k in 0usize..4usize {
+        long += (p.joint[j + k + 1usize] - p.joint[j + k]).len()
+    }
+    long * 0.79
+}
+
+/// Metres per stride. Animals of every size at the same Froude number move
+/// alike.
+pub fn stride(g: Gait, leg: f32, speed: f32) -> f32 {
+    leg * g.stride * max(0.45, 2.4 * pow(speed * speed / (GRAVITY * leg), 0.34))
+}
+
+/// Share of the stride each foot spends on the ground.
+pub fn duty(g: Gait, leg: f32, length: f32) -> f32 {
+    clamp(g.sweep * leg / length, 0.08, 0.7)
+}
+
+/// Where each leg is in its time on the ground, as an angle from the middle
+/// of it.
+@copy
+pub struct Beat {
+    pub cos: vec4,
+    pub sin: vec4,
+    /// Height of the shoulders and of the hips above their mean.
+    pub fore: f32,
+    pub hind: f32,
+    /// How far a lame foreleg throws the head up.
+    pub toss: f32,
+}
+
+pub fn beat(g: Gait, leg: f32, phase: f32, duty: f32, tempo: f32, going: f32) -> Beat {
+    if going == 0.0 {
+        return Beat { cos: vec4(0.0), sin: vec4(0.0), fore: 0.0, hind: 0.0, toss: 0.0 }
+    }
+    let mut cos = vec4(0.0)
+    let mut sin = vec4(0.0)
+    for k in 0usize..4usize {
+        let a = 6.2831855 * (phase - g.land[k] - 0.5 * duty)
+        cos[k] = a.cos() * going
+        sin[k] = a.sin() * going
+    }
+    let turn = 6.2831855 * max(tempo, 0.1)
+    let once = g.once * min(0.12 * leg, GRAVITY / (turn * turn))
+    let twice = g.twice * min(0.09 * leg, GRAVITY / (4.0 * turn * turn))
+    let ride = |a: usize, b: usize| {
+        let double = cos[a] * cos[a] - sin[a] * sin[a] + cos[b] * cos[b] - sin[b] * sin[b]
+        0.5 * (once * (cos[a] + cos[b]) + twice * double)
+    }
+    Beat { cos, sin, fore: ride(0usize, 1usize), hind: ride(2usize, 3usize), toss: 0.0 }
+}
+
+/// Spare leg `k` its share of the weight: the trunk is thrown up as it lands
+/// and comes down on the sound leg beside it.
+pub fn favour(mut b: Beat, k: usize, sore: f32, leg: f32) {
+    let hitch = sore * b.cos[k]
+    if k < 2usize {
+        b.fore += 0.035 * leg * hitch
+        b.toss = 0.16 * hitch
+    } else {
+        b.hind += 0.05 * leg * hitch
+    }
+}
+
+test "gaits change with speed and hold on to the one they are in" {
+    let p = plan(STAG)
+    let edge = mix(p.walk, p.trot, 0.5)
+    assert choose(STAG, WALK, p, edge * 0.95, 0.0) == WALK
+    assert choose(STAG, TROT, p, edge * 0.95, 0.0) == TROT
+    assert choose(STAG, TROT, p, p.gallop, 0.0) == GALLOP
+    assert choose(STAG, TROT, p, 6.0, 0.9) == STOT
+    assert choose(BEAR, TROT, p, 6.0, 0.9) != STOT
+}
+
+test "a walking foot is down for longer than it is up and a galloping one is not" {
+    // A hare hops instead of walking.
+    for form in STAG..HARE {
+        let p = plan(form)
+        let l = leg(p)
+        let w = gait(form, WALK)
+        let q = gait(form, GALLOP)
+        assert duty(w, l, stride(w, l, p.walk)) > 0.54
+        assert duty(q, l, stride(q, l, p.gallop)) < 0.3
+    }
+}

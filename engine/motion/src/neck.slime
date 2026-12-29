@@ -1,0 +1,78 @@
+//! Three links that carry the head: where the nose goes as they bend, and the
+//! bend that takes it somewhere.
+
+use anatomy.{Plan, plan, NECK, NAPE, POLL, HEAD, STAG, HARE}
+
+use crate.frame.{arc}
+
+/// How much of the neck's bend each joint has taken up.
+pub const SHARE: vec3 = vec3(0.5, 0.85, 1.0)
+
+/// As far as a neck bends upward.
+pub const BACK: f32 = 1.2
+
+/// Height a link contributes when its rest pose is pitched by `a` and then
+/// rolled until its back stands only `up` of upright, and how fast that height
+/// grows with the pitch.
+fn climb(v: vec3, a: f32, up: f32) -> vec2 {
+    let (c, s) = arc(a)
+    vec2(v.x * s + v.y * c * up, v.x * c - v.y * s * up)
+}
+
+/// Nod that lays the face along the surface of water, the brow a little higher.
+pub fn breathe(p: Plan) -> f32 {
+    let face = p.nose - p.joint[HEAD]
+    -0.15 - atan2(face.y, face.x)
+}
+
+/// As far as a neck bends down. Past that the head would only rise again
+/// beneath the chest.
+pub fn deepest(p: Plan, tilt: f32) -> f32 {
+    let link = p.joint[POLL] - p.joint[NAPE]
+    -1.35 - tilt - atan2(link.y, link.x)
+}
+
+/// Height of the nose above the root of a neck bent by `n`.
+pub fn nose(p: Plan, tilt: f32, n: f32, nod: f32, up: f32) -> f32 {
+    let mut y = climb(p.nose - p.joint[HEAD], nod, up).x
+    for i in 0usize..3usize {
+        y += climb(p.joint[NAPE + i] - p.joint[NECK + i], tilt + n * SHARE[i], up).x
+    }
+    y
+}
+
+/// Bend of the neck that brings the nose to a height above its root.
+pub fn stoop(p: Plan, tilt: f32, nod: f32, up: f32, height: f32, guess: f32) -> f32 {
+    let link = [p.joint[NAPE] - p.joint[NECK], p.joint[POLL] - p.joint[NAPE], p.joint[HEAD] - p.joint[POLL]]
+    let face = climb(p.nose - p.joint[HEAD], nod, up).x
+    let deepest = deepest(p, tilt)
+    let mut n = guess
+    for step in 0..4 {
+        let mut y = face - height
+        let mut slope = 0.0
+        for i in 0usize..3usize {
+            let rise = climb(link[i], tilt + n * SHARE[i], up)
+            y += rise.x
+            slope += rise.y * SHARE[i]
+        }
+        // Long strides would only take it back and forth across the answer.
+        n = clamp(n - clamp(y / max(slope, 0.25 * link[1].len()), -0.7, 0.7), deepest, BACK)
+    }
+    n
+}
+
+test "the neck stoops until the nose is where it was asked to be" {
+    for form in STAG..HARE + 1 {
+        let p = plan(form)
+        let root = p.joint[NECK].y
+        for guess in [0.0, -2.3, BACK] {
+            for height in [0.6 * root, root + min(0.08 * p.height, nose(p, 0.0, BACK, -0.35, 1.0))] {
+                let mut n = guess
+                for i in 0..3 {
+                    n = stoop(p, 0.0, -0.35, 1.0, height - root, n)
+                }
+                assert abs(root + nose(p, 0.0, n, -0.35, 1.0) - height) < 0.02 * p.height
+            }
+        }
+    }
+}

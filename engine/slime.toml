@@ -1,0 +1,13 @@
+[package]
+name = "slimeworld"
+version = "1.0.0"
+edition = "2026"
+
+[lib]
+path = "src/lib.slime"
+
+[dependencies]
+anatomy = { path = "anatomy" }
+cues = { path = "cues" }
+motion = { path = "motion" }
+sandbox = { path = "sandbox" }

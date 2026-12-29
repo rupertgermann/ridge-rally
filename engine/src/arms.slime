@@ -1,0 +1,266 @@
+//! A swimmer's arms. The sandbox keeps the phase of the stroke, and this
+//! module turns it into wrists, hands and elbows that the shader dresses.
+//! Poses are in metres from the eye: right, up and ahead of the body.
+
+use sandbox.{Game}
+
+use crate.valley.{ramp}
+
+pub struct Arms {
+    /// How far the hands have come up in place of the tool, from 0 to 1.
+    pub shown: f32,
+    /// Water on the gloves. It takes a while to run off and dry.
+    wet: f32,
+    pull: f32,
+    deep: f32,
+}
+
+/// The pose of one arm: where the wrist and shoulder are, which way the
+/// fingers point and which way the back of the hand looks.
+@copy
+struct Pose {
+    wrist: vec3,
+    ahead: vec3,
+    back: vec3,
+}
+
+const UPPER: f32 = 0.31
+
+const LOWER: f32 = 0.29
+
+pub fn rest(mut a: Arms) {
+    a.shown = 0.0
+    a.pull = 0.0
+}
+
+fn damp(from: f32, to: f32, rate: f32, dt: f32) -> f32 {
+    to + (from - to) * exp(-rate * dt)
+}
+
+fn blend(a: Pose, b: Pose, t: f32) -> Pose {
+    Pose {
+        wrist: a.wrist + (b.wrist - a.wrist) * t,
+        ahead: a.ahead + (b.ahead - a.ahead) * t,
+        back: a.back + (b.back - a.back) * t,
+    }
+}
+
+/// `free` is true once the tool is out of the hands.
+pub fn step(mut a: Arms, g: Game, free: bool, dt: f32) {
+    a.shown = clamp(a.shown + dt * if g.swimming && free {
+        3.6
+    } else {
+        -5.2
+    }, 0.0, 1.0)
+    a.wet = if g.swimming {
+        1.0
+    } else {
+        max(0.0, a.wet - dt * 0.04)
+    }
+    let ahead = g.velocity.x * g.yaw.sin() - g.velocity.z * g.yaw.cos()
+    let along = ahead * g.pitch.cos() + g.velocity.y * g.pitch.sin() * g.submerged
+    a.pull = damp(a.pull, g.stroking.x * ramp(0.2, 1.3, along), 4.5, dt)
+    a.deep = damp(a.deep, g.submerged, 3.4, dt)
+}
+
+// The breaststroke of the right arm by parts of a turn. At the surface the
+// hands sweep out, scoop in under the chin and shoot forward just awash.
+fn strokes(k: usize) -> Pose {
+    match k {
+        0usize => Pose {
+            wrist: vec3(0.088, -0.212, 0.53),
+            ahead: vec3(0.05, -0.2, 1.0),
+            back: vec3(-0.12, 1.0, 0.0),
+        },
+        1usize => Pose {
+            wrist: vec3(0.31, -0.228, 0.475),
+            ahead: vec3(0.4, -0.04, 0.91),
+            back: vec3(-0.62, 0.77, 0.1),
+        },
+        2usize => Pose {
+            wrist: vec3(0.33, -0.34, 0.29),
+            ahead: vec3(-0.24, -0.68, 0.69),
+            back: vec3(0.16, 0.5, 0.85),
+        },
+        3usize => Pose {
+            wrist: vec3(0.115, -0.325, 0.225),
+            ahead: vec3(-0.28, 0.24, 0.93),
+            back: vec3(0.78, 0.6, 0.06),
+        },
+        4usize => Pose {
+            wrist: vec3(0.068, -0.196, 0.37),
+            ahead: vec3(-0.06, -0.06, 1.0),
+            back: vec3(0.52, 0.85, -0.1),
+        },
+        _ => Pose {
+            wrist: vec3(0.076, -0.2, 0.5),
+            ahead: vec3(0.0, -0.16, 1.0),
+            back: vec3(0.12, 1.0, -0.05),
+        },
+    }
+}
+
+// Under water the pull carries on to the hips, where the arms trail through
+// the glide before they come forward along the body.
+fn glides(k: usize) -> Pose {
+    match k {
+        0usize => Pose {
+            wrist: vec3(0.092, -0.165, 0.54),
+            ahead: vec3(0.05, 0.02, 1.0),
+            back: vec3(-0.12, 1.0, 0.0),
+        },
+        1usize => Pose {
+            wrist: vec3(0.33, -0.19, 0.46),
+            ahead: vec3(0.42, -0.03, 0.9),
+            back: vec3(-0.62, 0.77, 0.1),
+        },
+        2usize => Pose {
+            wrist: vec3(0.36, -0.33, 0.16),
+            ahead: vec3(-0.12, -0.88, 0.45),
+            back: vec3(0.2, 0.42, 0.88),
+        },
+        3usize => Pose {
+            wrist: vec3(0.27, -0.45, -0.22),
+            ahead: vec3(-0.12, -0.5, -0.85),
+            back: vec3(0.8, -0.5, 0.2),
+        },
+        4usize => Pose {
+            wrist: vec3(0.26, -0.46, -0.24),
+            ahead: vec3(-0.34, -0.92, 0.04),
+            back: vec3(0.93, -0.2, 0.12),
+        },
+        _ => Pose {
+            wrist: vec3(0.13, -0.33, 0.21),
+            ahead: vec3(-0.25, 0.12, 0.95),
+            back: vec3(0.72, 0.68, 0.0),
+        },
+    }
+}
+
+// The six poses fall at equal parts of a turn. A curve through them keeps the
+// hands from stopping at any one.
+fn stroke(turn: f32, deep: f32) -> Pose {
+    let x = turn * 0.95492966
+    let k = min(5.0, x.floor())
+    let t = x - k
+    let i = k.trunc_i32().to_usize()
+    let mut knots = [strokes(0usize); 4]
+    for j in 0usize..4usize {
+        let at = (i + 5usize + j) % 6usize
+        knots[j] = blend(strokes(at), glides(at), deep)
+    }
+    let a = knots[0]
+    let b = knots[1]
+    let c = knots[2]
+    let d = knots[3]
+    Pose {
+        wrist: curve(a.wrist, b.wrist, c.wrist, d.wrist, t),
+        ahead: curve(a.ahead, b.ahead, c.ahead, d.ahead, t),
+        back: curve(a.back, b.back, c.back, d.back, t),
+    }
+}
+
+fn curve(a: vec3, b: vec3, c: vec3, d: vec3, t: f32) -> vec3 {
+    let u = t * t
+    let v = u * t
+    (b * 2.0 + (c - a) * t + (a * 2.0 - b * 5.0 + c * 4.0 - d) * u + (b * 3.0 - a - c * 3.0 + d) * v) * 0.5
+}
+
+// Sculling holds a resting swimmer up. The palms lean into each sweep.
+fn tread(turn: f32) -> Pose {
+    let swing = turn.cos()
+    Pose {
+        wrist: vec3(0.262 + 0.062 * swing, -0.226 + 0.012 * sin(2.0 * turn), 0.47 - 0.02 * swing),
+        ahead: vec3(-0.1 + 0.27 * swing, -0.2, 1.0),
+        back: vec3(0.36 * turn.sin(), 1.0, 0.0),
+    }
+}
+
+// Bend the arm at an elbow that hangs out and down.
+fn elbow(shoulder: vec3, wrist: vec3, out: vec3) -> vec3 {
+    let d = wrist - shoulder
+    let length = max(0.05, d.len())
+    let axis = d / length
+    let reach = min(length, UPPER + LOWER - 0.002)
+    let along = (UPPER * UPPER - LOWER * LOWER + reach * reach) / (2.0 * reach)
+    let high = sqrt(max(0.0, UPPER * UPPER - along * along))
+    let side = (out - axis * dot(out, axis)).normalize()
+    shoulder + axis * (along * length / reach) + side * high
+}
+
+/// Write both arms for a camera at `eye` that looks along `front`: wrist,
+/// fingers, back of the hand, elbow and shoulder of the right, then the left.
+pub fn write(a: Arms, g: Game, still: bool, eye: vec3, lateral: vec3, up: vec3, front: vec3, mut f: [f32]) {
+    let level = vec3(g.yaw.cos(), 0.0, g.yaw.sin())
+    // A body lies flat along the surface, and follows the eyes below it.
+    let heading = vec3(g.yaw.sin(), 0.0, -g.yaw.cos())
+    let ahead = (heading * (1.0 - a.deep) + front * a.deep + heading * 0.001).normalize()
+    let crown = cross(level, ahead)
+    let turn = if still {
+        1.2
+    } else {
+        g.gait
+    }
+    let lowered = 0.42 * (1.0 - a.shown) * (1.0 - a.shown)
+    let climb = ramp(0.0, 0.2, g.hoist)
+    for i in 0usize..2usize {
+        let side = if i == 0usize {
+            1.0
+        } else {
+            -1.0
+        }
+        let resting = tread(turn + 0.6 * i.to_f32())
+        let pose = blend(resting, stroke(g.gait, a.deep), if still {
+            0.0
+        } else {
+            a.pull
+        })
+        let right = level * side
+        let world = |v: vec3| right * v.x + crown * v.y + ahead * v.z
+        let shoulder = world(vec3(0.19, -0.21, -0.05))
+        let mut wrist = world(pose.wrist - vec3(0.0, lowered, 0.0))
+        let mut fingers = world(pose.ahead)
+        let mut back = world(pose.back)
+        if climb > 0.0 {
+            // Each hand holds its own place on the edge while the body rises.
+            let over = vec3(g.perch.x - g.hold.x, 0.0, g.perch.z - g.hold.z).normalize()
+            let place = g.perch - over * 0.3 + vec3(0.0, 0.035, 0.0) + right * 0.2 - eye - shoulder
+            let held = shoulder + place * min(1.0, 0.6 / place.len())
+            wrist += (held - wrist) * climb
+            fingers += (over + vec3(0.0, clamp(held.y, 0.0, 0.7), 0.0) - right * 0.15 - fingers) * climb
+            back += (vec3(0.0, 1.0, 0.0) - over * clamp(held.y, 0.0, 0.7) - back) * climb
+        }
+        fingers = fingers.normalize()
+        back = (back - fingers * dot(back, fingers)).normalize()
+        let joint = elbow(shoulder, wrist, world(vec3(0.8, -0.55, -0.1)))
+        let points = [wrist, fingers, back, joint, shoulder]
+        for j in 0usize..5usize {
+            let at = 20usize * i + 4usize * j
+            let v = points[j]
+            f[at] = dot(v, lateral)
+            f[at + 1usize] = dot(v, up)
+            f[at + 2usize] = -dot(v, front)
+            f[at + 3usize] = 0.0
+        }
+        f[20usize * i + 3usize] = a.shown
+        f[20usize * i + 7usize] = a.wet
+    }
+}
+
+test "arms keep their length and come round without a jerk" {
+    let mut before = [strokes(0usize); 2]
+    for i in 0usize..241usize {
+        let turn = 6.2831 * (i % 240usize).to_f32() / 240.0
+        for deep in 0usize..2usize {
+            let pose = stroke(turn, deep.to_f32())
+            let shoulder = vec3(0.19, -0.21, -0.05)
+            let joint = elbow(shoulder, pose.wrist, vec3(0.8, -0.55, -0.1))
+            assert abs((joint - shoulder).len() - UPPER) < 0.02 && abs((joint - pose.wrist).len() - LOWER) < 0.02
+            assert pose.ahead.len() > 0.4 && cross(pose.ahead, pose.back).len() > 0.25
+            if i > 0usize {
+                assert (pose.wrist - before[deep].wrist).len() < 0.03
+            }
+            before[deep] = pose
+        }
+    }
+}

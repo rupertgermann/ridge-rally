@@ -1,0 +1,387 @@
+//! The light every surface shares: sun, sky, storm, haze and lamps, and the
+//! film that develops them. Landscape and animals stand in the same air.
+
+// All passes share the same sky, sun, exposure, camera and shadow volume.
+@copy
+pub struct Frame {
+    pub eye: vec4,
+    pub east: vec4,
+    pub up: vec4,
+    pub front: vec4,
+    pub sun: vec4,
+    pub source: vec4,
+    pub across: vec4,
+    pub high: vec4,
+    pub center: vec4,
+    pub focus: vec4,
+    pub lantern: vec4,
+    pub lantern_b: vec4,
+    pub viewport: vec4,
+    pub distant: vec4,
+    pub axis: vec4,
+    pub slope: vec4,
+    pub pixel: vec4,
+    pub motion: vec4,
+    pub wake: vec4,
+    pub trail: vec4,
+    pub contact: vec4,
+    pub origin: vec4,
+    pub tool: vec4,
+    pub plume: vec4,
+    pub spray: vec4,
+    pub plume_b: vec4,
+    pub spray_b: vec4,
+    pub world: vec4,
+    pub body_a: vec4,
+    pub axis_a: vec4,
+    pub body_b: vec4,
+    pub axis_b: vec4,
+    pub body_c: vec4,
+    pub axis_c: vec4,
+    pub body_d: vec4,
+    pub axis_d: vec4,
+    // Storm, standing water, gust and lightning flash. Then the direction the
+    // wind blows toward, with the bearing and distance of the latest strike.
+    pub climate: vec4,
+    pub bolt: vec4,
+    // Rings as x, z, birth and strength.
+    pub rings: [vec4; 8],
+    // Lit fireflies, with their brightness.
+    pub sparks: [vec4; 10],
+    // The nearest bodies that move through the water, two rows each: place and
+    // heading, then speed, half width, bend of the path in radians a metre and
+    // metres of wake.
+    pub swimmers: [vec4; 16],
+    // Whether the eye is under water, from 0 to 1. The height of the water over
+    // it, waves included. How freshly water runs off the lens, from 1 at the
+    // moment of surfacing to 0. The breath that is left, from 1 to 0.
+    pub dive: vec4,
+    // The swimmer's right arm, then the left, in camera space: the wrist and how
+    // far the hands are up, the way the fingers point and how wet the glove is,
+    // the back of the hand, the elbow and the shoulder.
+    pub arms: [vec4; 10],
+    // The level of the still water around the eye, and whether the whole lens is
+    // under it. The land above and the land below are then drawn apart. Last,
+    // whether any water touches the lens.
+    pub water: vec4,
+}
+
+pub fn sat(x: f32) -> f32 {
+    clamp(x, 0.0, 1.0)
+}
+
+pub fn ramp(a: f32, b: f32, x: f32) -> f32 {
+    let t = sat((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn blend(a: vec3, b: vec3, t: f32) -> vec3 {
+    a + (b - a) * t
+}
+
+pub fn bell(x: f32) -> f32 {
+    exp2(-1.442695 * x)
+}
+
+pub fn positive(x: f32) -> f32 {
+    max(x, 0.0)
+}
+
+// The simulation owns the weather. See src/weather.slime.
+pub fn storm(f: Frame) -> f32 {
+    f.climate.x
+}
+
+// Height of the waves over still water. A swimmer rides the same ones, so
+// keep this equal to `swell` in the sandbox. The gust is `f.climate.z`.
+pub fn swell(p: vec2, time: f32, gust: f32) -> f32 {
+    let long = 0.014 * sin(dot(p, vec2(0.46, -1.12)) - 3.44 * time)
+    let short = 0.01 * sin(dot(p, vec2(1.31, 1.55)) - 4.46 * time + 1.3)
+    let chop = 0.006 * sin(dot(p, vec2(-3.02, 2.14)) - 6.02 * time + 4.1)
+    (0.35 + 1.5 * gust) * (long + short + chop)
+}
+
+/// How steeply the waves rise to the east and to the south.
+pub fn swell_slope(p: vec2, time: f32, gust: f32) -> vec2 {
+    let long = 0.014 * cos(dot(p, vec2(0.46, -1.12)) - 3.44 * time)
+    let short = 0.01 * cos(dot(p, vec2(1.31, 1.55)) - 4.46 * time + 1.3)
+    let chop = 0.006 * cos(dot(p, vec2(-3.02, 2.14)) - 6.02 * time + 4.1)
+    (vec2(0.46, -1.12) * long + vec2(1.31, 1.55) * short + vec2(-3.02, 2.14) * chop) * (0.35 + 1.5 * gust)
+}
+
+/// Water slows light by a third, which bends every ray that crosses the surface.
+pub const BEND: f32 = 1.333
+
+/// Where the eye stands in this pass: itself, or its image in the water.
+pub fn vantage(f: Frame) -> vec3 {
+    if f.front.w < 0.0 {
+        vec3(f.eye.x, 2.0 * f.water.x - f.eye.y, f.eye.z)
+    } else {
+        f.eye.xyz
+    }
+}
+
+// The view up through the surface has its own pass.
+fn skylit(f: Frame) -> bool {
+    f.front.w > 0.0 && f.pixel.z == 0.0
+}
+
+/// Cut the land along the water while the eye is under. A corner on the far
+/// side slides along its slope to the waterline, so nothing gapes there.
+/// `slope` is the normal of open ground, or upright for anything else.
+pub fn shear(f: Frame, w: vec3, slope: vec3) -> vec3 {
+    let over = w.y - f.water.x
+    if f.water.y < 0.5 || (over > 0.0) == skylit(f) {
+        return w
+    }
+    let run = slope.xz * (over * slope.y / max(0.01, dot(slope.xz, slope.xz)))
+    let reach = min(1.0, 1.4 / max(0.001, run.len()))
+    vec3(w.x + run.x * reach, f.water.x, w.z + run.y * reach)
+}
+
+/// How far a point lies inside the part of the world that this pass shows. What
+/// lies across the water has no place in it, and beneath the bright disc
+/// overhead the surface mirrors nothing.
+pub fn within(f: Frame, p: vec3) -> f32 {
+    let over = p.y - f.water.x
+    if f.water.y < 0.5 {
+        return if f.front.w < 0.0 {
+            over
+        } else {
+            1.0
+        }
+    }
+    if skylit(f) {
+        return over - 0.0005
+    }
+    let d = p - vantage(f)
+    let shown = if f.front.w < 0.0 {
+        d.xz.len() * BEND - d.len()
+    } else {
+        1.0
+    }
+    min(-0.0005 - over, shown)
+}
+
+// Seen from below, the whole sky and shore crowd into a bright disc. Find the
+// tangent `t` of the ray in air that reaches the point, then stand the point
+// where the ray in water appears to come from. The sum of both runs grows
+// steadily with `t` and bends one way, so Newton's steps never overshoot.
+fn refracted(f: Frame, w: vec3) -> vec3 {
+    let v = w - f.eye.xyz
+    let sunk = max(0.001, f.water.x - f.eye.y)
+    let high = max(0.0005, w.y - f.water.x)
+    let run = max(0.0001, v.xz.len())
+    let mut t = run / (high + sunk / BEND)
+    for i in 0u32..5u32 {
+        let wide = BEND * BEND + (BEND * BEND - 1.0) * t * t
+        let root = sqrt(wide)
+        let miss = sunk * t / root + high * t - run
+        t -= miss / (sunk * BEND * BEND / (wide * root) + high)
+    }
+    let lean = t / (sqrt(1.0 + t * t) * BEND)
+    let rise = sqrt(1.0 - lean * lean)
+    let length = sunk / rise + high * sqrt(1.0 + t * t)
+    f.eye.xyz + vec3(v.x / run * lean, rise, v.z / run * lean) * length
+}
+
+/// Where a point appears to be, relative to the eye.
+pub fn apparent(f: Frame, w: vec3) -> vec3 {
+    if f.front.w < 0.0 {
+        return vec3(w.x, 2.0 * f.water.x - w.y, w.z) - f.eye.xyz
+    }
+    if f.water.y > 0.5 && skylit(f) {
+        return refracted(f, w) - f.eye.xyz
+    }
+    w - f.eye.xyz
+}
+
+/// Between an eye and a thing that are both under water there is no air.
+pub fn drowned(f: Frame, y: f32) -> bool {
+    f.water.y > 0.5 && y < f.water.x
+}
+
+// A discharge lights the cloud base, the air and the ground alike.
+pub fn lightning(f: Frame) -> vec3 {
+    vec3(0.67, 0.81, 1.16) * f.climate.w
+}
+
+// The broad spring under Frostpine is offset from the grid of deeper
+// galleries. Its cool light bounces onto the cave roof and through the fog.
+pub fn spring_delta(p: vec3) -> vec3 {
+    let main = p - vec3(-137.0, 23.94, -151.0)
+    let deep = vec3(fract(p.x / 64.0 + 0.5) * 64.0 - 32.0, p.y + 19.1, fract(p.z / 64.0 + 0.5) * 64.0 - 32.0)
+    if dot(main, main) < dot(deep, deep) {
+        main
+    } else {
+        deep
+    }
+}
+
+// Tone curve with a soft shoulder. Remain in linear light through shading and fog.
+pub fn develop(light: vec3) -> vec3 {
+    let c = light * 1.17
+    let k = c * (c * 2.51 + vec3(0.03)) / (c * (c * 2.43 + vec3(0.59)) + vec3(0.14))
+    vec3(sqrt(sat(k.x)), sqrt(sat(k.y)), sqrt(sat(k.z)))
+}
+
+// The light a developed colour stands for. Water is laid over the finished
+// picture, but takes its share from the light.
+pub fn undevelop(c: vec3) -> vec3 {
+    vec3(exposed(c.x), exposed(c.y), exposed(c.z))
+}
+
+fn exposed(c: f32) -> f32 {
+    let k = c * c
+    let a = 2.51 - 2.43 * k
+    let b = 0.59 * k - 0.03
+    (b + sqrt(b * b + 0.56 * a * k)) / (2.34 * a)
+}
+
+pub fn horizon(f: Frame, d: vec3) -> vec3 {
+    let mu = positive(dot(d, f.sun.xyz))
+    let low = f.source.w
+    let gold = (0.05 + low * 0.92) * mu * mu
+    let haze = blend(vec3(0.29, 0.528, 0.742), vec3(1.32, 0.569, 0.203), gold)
+    blend(vec3(0.023, 0.053, 0.127), haze, f.sun.w)
+}
+
+pub fn atmosphere(f: Frame, dir: vec3) -> vec3 {
+    let y = positive(dir.y)
+    let mu = positive(dot(dir, f.sun.xyz))
+    let zenith = blend(vec3(0.002, 0.005, 0.018), vec3(0.026, 0.122, 0.269), f.sun.w)
+    let altitude = bell(4.96 * y)
+    let rose = vec3(0.253, 0.084, 0.041) * (f.source.w * f.sun.w * bell(12.0 * abs(y - 0.126)))
+    let sky = blend(zenith * (1.0 - y * 0.59), horizon(f, dir), altitude) + rose
+    let aureole = 0.027 * pow(mu, 10.0) + 0.079 * pow(mu, 96.0) + 0.32 * pow(mu, 1260.0)
+    sky + f.source.xyz * aureole
+}
+
+// Integrate over a shallow layer at the lake and a much thinner layer
+// above the timberline. The valley haze falls away as the viewer climbs.
+pub fn mist(f: Frame, lit: vec3, p: vec3, d: vec3) -> vec3 {
+    let dist = d.len()
+    if drowned(f, p.y) {
+        return lit
+    }
+    if f.world.x == 1.0 {
+        let pool = bell(0.28 * abs(p.y - 0.9))
+        let haze = blend(vec3(0.009, 0.024, 0.039), vec3(0.021, 0.095, 0.109), pool)
+        return blend(lit, haze, 1.0 - bell(positive(dist - 4.0) * (0.014 + 0.013 * pool)))
+    }
+    if f.world.x == 2.0 {
+        let fog = vec3(0.019, 0.046, 0.093) + vec3(0.014, 0.057, 0.043) * bell(abs(p.y - 1.0) * 0.13)
+        return blend(lit, fog, 1.0 - bell(positive(dist - 7.0) * 0.0027))
+    }
+    let dir = d / max(dist, 0.01)
+    let depth = positive(dist - 9.0)
+    let basin = bell(0.032 * positive(0.75 * p.y + 0.25 * f.eye.y))
+    let rain = storm(f)
+    let fog = depth * (0.00021 + 0.00109 * basin + 0.0033 * rain + 0.00056 * ramp(16.0, 74.0, f.eye.y))
+    let low = ramp(96.0, 265.0, dist) * bell(0.064 * abs(p.y - 3.1)) * bell(0.029 * positive(f.eye.y))
+    let air = blend(vec3(0.019, 0.043, 0.098), vec3(0.083, 0.196, 0.316), f.sun.w)
+    let angle = positive(dot(f.sun.xyz, dir))
+    let veil = air + f.source.xyz * (0.039 * pow(angle, 4.0) + 0.246 * pow(angle, 22.0))
+    let sheet = blend(vec3(0.139, 0.186, 0.231), vec3(0.049, 0.074, 0.099), ramp(0.08, 0.38, dir.y)) * (0.12 + 0.88 * f.sun.w)
+    let scattered = blend(veil, sheet, rain) + lightning(f) * 0.34
+    let daylight = blend(lit, scattered, 1.0 - bell(fog + low * 0.21))
+    if f.world.y <= 0.0 {
+        return daylight
+    }
+    let local = spring_delta(p)
+    let pool = bell(0.239 * abs(local.y - 0.91)) * bell(0.026 * local.xz.len())
+    let cool = blend(vec3(0.008, 0.022, 0.036), vec3(0.011, 0.108, 0.127), pool)
+    let dust = blend(lit, cool, 1.0 - bell(positive(dist - 3.0) * (0.022 + 0.024 * pool)))
+    blend(daylight, dust, f.world.y * ramp(118.0, 53.0, dist))
+}
+
+pub fn ridge_light(f: Frame, p: vec3) -> vec3 {
+    let v = p - vec3(0.0, 87.0, 0.0)
+    vec3(dot(v, f.axis.xyz) * f.axis.w, dot(v, f.slope.xyz) * f.slope.w, -dot(v, f.distant.xyz) * 0.00065)
+}
+
+pub fn project_light(f: Frame, p: vec3) -> vec3 {
+    let v = p - f.center.xyz
+    vec3(dot(v, f.across.xyz) * f.across.w, dot(v, f.high.xyz) * f.across.w, -dot(v, f.sun.xyz) * 0.006)
+}
+
+pub fn sunlight(f: Frame, p: vec3, depth: depth_texture2d, valley: depth_texture2d, tap: comparison_sampler) -> f32 {
+    let l = project_light(f, p)
+    let fade = ramp(0.81, 0.996, max(abs(l.x), abs(l.y)))
+    let uv = l.xy * 0.5 + vec2(0.5)
+    let z = 0.49981 + l.z * 0.5
+    let step = f.high.w
+    let sum = depth.compare(tap, uv + vec2(0.84, 0.34) * step, z) + depth.compare(tap, uv + vec2(-0.84, -0.34) * step, z) + depth.compare(tap, uv + vec2(-0.34, 0.84) * step, z) + depth.compare(tap, uv + vec2(0.34, -0.84) * step, z)
+    let ridge = ridge_light(f, p)
+    let ridge_uv = ridge.xy * 0.5 + vec2(0.5)
+    let shadow = valley.compare(tap, ridge_uv, 0.49939 + ridge.z * 0.5)
+    let peaks = valley.compare(tap, ridge_uv, 0.475 + ridge.z * 0.5)
+    let beyond = ramp(0.93, 1.0, max(abs(ridge.x), abs(ridge.y)))
+    let far = mix(shadow, 1.0, beyond)
+    mix(sum * 0.25 * mix(peaks, 1.0, beyond), far, fade)
+}
+
+pub fn bounce(f: Frame, y: f32) -> vec3 {
+    let hemi = 0.62 + 0.38 * y
+    if f.world.x == 1.0 {
+        return vec3(0.138, 0.205, 0.236) * hemi
+    }
+    if f.world.x == 2.0 {
+        return vec3(0.184, 0.287, 0.427) * hemi
+    }
+    let moon = vec3(0.084, 0.133, 0.218)
+    let diffuse = vec3(0.226, 0.303, 0.401)
+    let facing = blend(moon, diffuse, f.sun.w) * hemi
+    let ground = vec3(0.056, 0.041, 0.023) * (f.sun.w * positive(0.51 - y))
+    (facing + ground) * (1.0 - f.world.y * 0.71) + lightning(f) * (hemi * 0.93)
+}
+
+/// Sunlight that ground of this colour throws back up. Whoever stands on it
+/// keeps some of it dark.
+pub fn earthlight(f: Frame, ground: vec3, y: f32) -> vec3 {
+    ground * f.source.xyz * (positive(f.sun.y) * (0.5 - 0.5 * y) * 0.8 * (1.0 - 0.94 * storm(f)) * (1.0 - f.world.y))
+}
+
+pub fn lamplight(f: Frame, p: vec3) -> vec3 {
+    let a = p - f.lantern.xyz
+    let b = p - f.lantern_b.xyz
+    let day = if f.world.x == 1.0 {
+        1.48
+    } else {
+        mix(1.0 - 0.92 * f.sun.w * ramp(0.02, 0.37, f.sun.y), 1.22, f.world.y)
+    }
+    let flicker = 0.074 * sin(f.eye.w * 13.4) + 0.062 * sin(f.eye.w * 7.7)
+    let first = 1.0 - (0.55 - flicker) * ramp(5.0, 7.0, f.lantern.w)
+    let second = 1.0 - (0.55 - flicker) * ramp(5.0, 7.0, f.lantern_b.w)
+    let light = f.lantern.w * first / (0.64 + dot(a, a)) + f.lantern_b.w * second / (0.64 + dot(b, b))
+    let impact = p - f.plume.xyz
+    let flame = if f.spray.w == 7.0 {
+        bell(f.plume.w * 8.7) / (0.28 + dot(impact, impact))
+    } else {
+        0.0
+    }
+    vec3(1.0, 0.42, 0.085) * (light * day + flame * 0.78)
+}
+
+// The light the player carries underground, on a surface that meets it at
+// the cosine `facing`. Rock and animals share it.
+pub fn torchlight(f: Frame, d: vec3, facing: f32) -> vec3 {
+    let range = dot(d, d)
+    if f.world.x == 1.0 {
+        return vec3(1.52, 0.774, 0.32) * ((0.28 + 0.81 * facing) / (1.0 + 0.17 * range))
+    }
+    vec3(1.23, 0.744, 0.426) * ((0.16 + 0.89 * facing) / (1.0 + 0.22 * range) * f.world.y)
+}
+
+// Convert height differences along screen axes into a world-space normal,
+// preserving the size of pores, cracks and wood fibres as the camera moves.
+pub fn relief_normal(p: vec3, normal: vec3, height: f32) -> vec3 {
+    let u = dpdx(p)
+    let v = dpdy(p)
+    let s = cross(v, normal)
+    let t = cross(normal, u)
+    let jacobian = dot(u, s)
+    let gradient = s * dpdx(height) + t * dpdy(height)
+    let tangent = gradient * (sign(jacobian) / max(0.00000001, abs(jacobian)))
+    (normal - tangent / max(1.0, tangent.len() * 1.61)).normalize()
+}

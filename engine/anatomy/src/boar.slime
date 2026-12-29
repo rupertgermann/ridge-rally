@@ -1,0 +1,61 @@
+//! Wild boar. A wedge: high heavy shoulders, light quarters and a long head
+//! that is a third of the animal.
+
+use crate.{
+    Plan,
+    blank,
+    quadruped,
+    pair,
+    face,
+    tail,
+    zone,
+    PELVIS,
+    LOIN,
+    CHEST,
+    NECK,
+    NAPE,
+    POLL,
+    HEAD,
+    JAW,
+    BELLY,
+    THROAT,
+}
+
+/// A point of the head: `along` metres from the crest of the skull toward
+/// the snout, `up` from the straight line of the forehead, `out` to the right.
+pub fn skull(along: f32, up: f32, out: f32) -> vec3 {
+    vec3(0.55 + 0.852 * along + 0.523 * up, 0.745 - 0.523 * along + 0.852 * up, out)
+}
+
+pub fn boar() -> Plan {
+    let mut p = blank()
+    quadruped(mut p)
+    p.joint[PELVIS] = vec3(-0.385, 0.65, 0.0)
+    p.joint[LOIN] = vec3(-0.17, 0.68, 0.0)
+    p.joint[CHEST] = vec3(0.08, 0.7, 0.0)
+    p.joint[NECK] = vec3(0.31, 0.655, 0.0)
+    p.joint[NAPE] = vec3(0.4, 0.655, 0.0)
+    p.joint[POLL] = vec3(0.48, 0.655, 0.0)
+    p.joint[HEAD] = skull(0.03, -0.09, 0.0)
+    p.joint[JAW] = skull(0.1, -0.115, 0.0)
+    p.nose = skull(0.52, -0.045, 0.0)
+    face(mut p, skull(0.19, -0.042, 0.06), vec3(0.45, 0.12, 1.0), 0.45, skull(0.045, -0.02, 0.062))
+    tail(mut p, vec3(-0.5, 0.59, 0.0), vec3(-0.014, -0.068, 0.0))
+    pair(mut p, true, [vec3(0.22, 0.74, 0.075), vec3(0.38, 0.51, 0.112), vec3(0.255, 0.395, 0.114), vec3(0.286, 0.195, 0.104), vec3(0.288, 0.078, 0.1)], vec3(0.322, 0.0, 0.1))
+    pair(mut p, false, [vec3(-0.365, 0.66, 0.07), vec3(-0.415, 0.575, 0.095), vec3(-0.27, 0.425, 0.115), vec3(-0.462, 0.245, 0.095), vec3(-0.417, 0.078, 0.092)], vec3(-0.383, 0.0, 0.092))
+    p.joint[BELLY] = vec3(-0.06, 0.43, 0.0)
+    p.joint[THROAT] = vec3(0.47, 0.5, 0.0)
+    p.walk = 1.15
+    p.trot = 3.0
+    p.gallop = 9.5
+    p.height = 0.86
+    p.reach = 0.66
+    p.tip = 0.03
+    p.girth = 0.21
+    zone(mut p, CHEST, vec3(0.04, 0.6, 0.0), vec3(0.3, 0.6, 0.0), 0.2, 1.45)
+    zone(mut p, LOIN, vec3(-0.24, 0.6, 0.0), vec3(0.02, 0.59, 0.0), 0.185, 1.1)
+    zone(mut p, PELVIS, vec3(-0.43, 0.57, 0.0), vec3(-0.28, 0.585, 0.0), 0.155, 0.85)
+    zone(mut p, NECK, vec3(0.32, 0.62, 0.0), vec3(0.48, 0.61, 0.0), 0.165, 1.2)
+    zone(mut p, HEAD, skull(0.08, -0.09, 0.0), skull(0.46, -0.055, 0.0), 0.085, 1.7)
+    p
+}

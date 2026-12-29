@@ -1,0 +1,810 @@
+//! The rules of the wild, tried out in real country.
+
+use anatomy.{STAG, HIND, WOLF, BOAR, BEAR, HARE, SPIDER}
+
+use cues.{Cue, DEER_CRY, DEER_GRUNT, GROWL, HOWL}
+
+use motion.{Bone, FEED, FLINCH, STRIKE, REAR, THREAT, SWIM, DEAD}
+
+use sandbox.{Block, Game, Input, Tree, arrive, fresh, ground, idle, start, tick as play, view}
+
+use crate.cavern.{populate as cavern}
+
+use crate.frontier.{fill as frontier}
+
+use crate.mesh.{drip}
+
+use crate.stratum.{prepare}
+
+use crate.valley.{populate as valley}
+
+use crate.wildlife.{reset, tick, welcome}
+
+use crate.wildlife.being.{
+    Animal,
+    Band,
+    Build,
+    Calls,
+    Errand,
+    Guard,
+    Mode,
+    Moment,
+    Presence,
+    Target,
+    Wild,
+    NOBODY,
+    PLAYER,
+    alive,
+    fair,
+    newborn,
+}
+
+use crate.wildlife.combat.{defend, fight, pierce, suffer}
+
+use crate.wildlife.compass.{unit}
+
+use crate.wildlife.flesh.{watched}
+
+use crate.wildlife.life.{chime, footed, sing}
+
+use crate.wildlife.memory.{RECORD, record}
+
+use crate.wildlife.terrain.{CORNER, Land, NOWHERE, Tread, escape, footing, route, steepness, survey}
+
+use crate.wildlife.voice.{caution, growl, murmur, utter}
+
+struct Country {
+    g: Game,
+    h: [f32; 444675],
+    trees: [Tree; 5200],
+    total: usize,
+    w: Wild,
+}
+
+pub fn vacant() -> Wild {
+    let band = Band {
+        kind: 0,
+        first: 0usize,
+        size: 0usize,
+        errand: Errand.Forage,
+        until: 0.0,
+        goal: vec2(0.0),
+        mark: NOBODY,
+        chasing: false,
+        escape: vec2(0.0),
+        cowed: 0.0,
+        spent: 0.0,
+        loss: 0.0,
+        turn: 0.0,
+        arc: vec2(0.0),
+        chorus: 0.0,
+        away: 0.0,
+        luck: 1u32,
+    }
+    let bone = Bone {
+        x: vec3(1.0, 0.0, 0.0),
+        y: vec3(0.0, 1.0, 0.0),
+        z: vec3(0.0, 0.0, 1.0),
+        p: vec3(0.0),
+    }
+    Wild {
+        health: 1.0,
+        hunger: 1.0,
+        food: 3,
+        hurt: 0.0,
+        phase: 0.0,
+        focus: 0,
+        enemy_hp: 0.0,
+        carcass: false,
+        dressing: 0.0,
+        gathered: 0,
+        notice: 0,
+        guard: 0.0,
+        menace: 0.0,
+        animals: [newborn(0); 24],
+        bands: [band; 8],
+        you: Presence {
+            eye: vec3(0.0),
+            feet: vec3(0.0),
+            velocity: vec2(0.0),
+            speed: 0.0,
+            plain: 0.0,
+            noise: 0.0,
+            scent: 1.0,
+            mortal: true,
+            buried: false,
+            fire: 0.0,
+        },
+        land: Land {
+            solid: [0u32; 18432],
+            cellar: [0u32; 4608],
+            sheer: [0u32; 4608],
+            height: [0.0; 9216],
+            trees: [0.0; 2304],
+            fires: [vec3(0.0); 8],
+            burning: 0usize,
+            cost: [0.0; 9216],
+            from: [0u32; 9216],
+            station: [vec2(0.0); 9216],
+            heap: [vec2(0.0); 8192],
+        },
+        clock: 0.0,
+        rest: 0.0,
+        choke: 0.0,
+        peak: 0.0,
+        swing: NOBODY,
+        attacking: false,
+        host: Guard {
+            facing: vec2(0.0),
+            held: false,
+            window: 0.0,
+            recovery: 0.0,
+            recoil: 0.0,
+            raise: 0.0,
+        },
+        mercy: 0.0,
+        echo: 0.0,
+        router: 0usize,
+        tended: 0.0,
+        builds: [Build { walk: 1.0, trot: 1.0, gallop: 1.0, height: 1.0, reach: 1.0, girth: 1.0 }; 10],
+        targets: [Target {
+            a: vec3(0.0),
+            b: vec3(0.0),
+            radius: 0.0,
+            vital: 0.0,
+            bone,
+            joint: vec3(0.0),
+        }; 240],
+        calls: Calls {
+            cues: [Cue { id: 0, emitter: 0, at: vec3(0.0), gain: 0.0, size: 0.0, detail: 0.0 }; 64],
+            pending: 0usize,
+        },
+    }
+}
+
+fn country(realm: i32) -> Country {
+    let tree = Tree { x: 0.0, z: 0.0, height: 0.0, cut: false }
+    let mut c = Country {
+        g: fresh(),
+        h: [0.0; 444675],
+        trees: [tree; 5200],
+        total: 0usize,
+        w: vacant(),
+    }
+    c.g.realm = realm
+    c.total = if realm == 1 {
+        cavern(mut c.h[0usize..148225usize], mut c.trees)
+    } else if realm == 2 {
+        frontier(c.g, mut c.h[0usize..148225usize], mut c.trees)
+    } else {
+        valley(mut c.h[0usize..148225usize], mut c.trees)
+    }
+    start(mut c.g, c.h)
+    prepare(c.g, mut c.h)
+    if realm != 0 {
+        arrive(mut c.g, c.h, vec2(0.0))
+    }
+    reset(mut c.w, c.g, c.h, c.trees[0usize..c.total], c.h[0usize..0usize], 0.0, false)
+    c
+}
+
+// Let time go by with the player at one place, moving if a velocity says so.
+fn elapse(mut c: Country, m: Moment, velocity: vec2, seconds: f32) {
+    let dt = 0.033
+    for k in 0..(seconds / dt).trunc_i32() {
+        let mut input = idle()
+        let step = velocity * dt
+        c.g.eye += vec3(step.x, 0.0, step.y)
+        tick(mut c.w, c.g, c.h, mut input, dt, m, false)
+        c.w.calls.pending = 0usize
+    }
+}
+
+// One step in which the player presses on and the animals press back.
+fn press(mut c: Country, m: Moment, forward: f32) {
+    let mut input = Input { forward, ..idle() }
+    tick(mut c.w, c.g, c.h, mut input, 0.033, m, false)
+    c.w.calls.pending = 0usize
+    play(mut c.g, mut c.h, mut c.trees[0usize..c.total], input, 0.033)
+}
+
+fn bring(mut c: Country, form: i32, at: vec2, dir: vec2) -> usize {
+    let i = c.w.bands[0].first
+    for k in 0usize..24usize {
+        c.w.animals[k].form = 0
+    }
+    for b in 0usize..8usize {
+        c.w.bands[b].size = 0usize
+        c.w.bands[b].away = 10000.0
+    }
+    c.w.bands[0].kind = form
+    c.w.bands[0].size = 1usize
+    let p = vec3(at.x, ground(c.h, at.x, at.y), at.y)
+    c.w.animals[i] = Animal { p, dir, goal: at, via: at, hunger: 0.9, until: 30.0, ..newborn(form) }
+    i
+}
+
+test "everyone arrives on open ground and out of the player's arms" {
+    for realm in 0..3 {
+        let c = country(realm)
+        let mut count = 0
+        for i in 0usize..24usize {
+            let a = c.w.animals[i]
+            if a.form != 0 {
+                count += 1
+                assert footing(c.w.land, c.g, c.h, a.form == SPIDER, a.p.xz) != NOWHERE
+                assert (a.p.xz - c.g.eye.xz).len() > 6.0
+                assert a.form == SPIDER || a.p.y >= 0.3
+            }
+        }
+        assert count >= 8
+    }
+}
+
+test "a new world opens on a stag and two hinds beside the lake" {
+    let mut c = country(0)
+    welcome(mut c.w, c.h)
+    let forms = [STAG, HIND, HIND]
+    for i in 0usize..3usize {
+        assert c.w.animals[i].form == forms[i]
+        assert (c.w.animals[i].p.xz - c.g.eye.xz).len() < 24.0
+    }
+}
+
+test "ten minutes pass in every realm without a broken animal" {
+    for realm in 0..3 {
+        let mut c = country(realm)
+        let mut m = fair(6.0)
+        for k in 0..600 {
+            m.hour = 6.0 + k.to_f32() / 90.0
+            elapse(mut c, m, vec2(0.0), 1.0)
+            for i in 0usize..24usize {
+                let a = c.w.animals[i]
+                if alive(a) {
+                    assert abs(a.p.x) < 190.1 && abs(a.p.z) < 190.1 && abs(a.p.y) < 300.0
+                    assert abs(a.dir.len() - 1.0) < 0.01 && a.speed >= 0.0 && a.speed < 14.0
+                    assert footing(c.w.land, c.g, c.h, a.form == SPIDER, a.p.xz) != NOWHERE
+                }
+            }
+        }
+    }
+}
+
+test "a hind runs from somebody who runs at it and not from somebody who sits still" {
+    let mut c = country(0)
+    let i = bring(mut c, HIND, vec2(4.0, -2.0), vec2(0.0, 1.0))
+    let from = c.w.animals[i].p
+    let quiet = from + vec3(0.0, 1.7, 34.0)
+    c.g.eye = quiet
+    elapse(mut c, fair(12.0), vec2(0.0), 4.0)
+    assert c.w.animals[i].mode != Mode.Flight
+    c.g.noise = 1.0
+    elapse(mut c, fair(12.0), vec2(0.0, -6.5), 4.0)
+    assert c.w.animals[i].mode == Mode.Flight
+    elapse(mut c, fair(12.0), vec2(0.0), 4.0)
+    assert (c.w.animals[i].p - from).len() > 20.0
+}
+
+test "nobody takes a wall for a way out" {
+    let mut c = country(0)
+    let at = vec2(0.5, -8.4)
+    let p = vec3(at.x, ground(c.h, at.x, at.y), at.y)
+    for k in 0usize..5usize {
+        c.g.blocks[k] = Block {
+            x: k.to_i32() - 2,
+            y: ground(c.h, at.x, -9.5).floor().trunc_i32(),
+            z: -10,
+            kind: 6,
+        }
+    }
+    c.g.count = 5
+    survey(mut c.w.land, c.g, c.h, c.trees[0usize..c.total], vec2(-16.0), vec2(16.0))
+    let away = vec2(0.0, -1.0)
+    let t = Tread { burrows: false, climb: 0.95, wade: 0.5, swims: false }
+    // The lake and the wall are behind it, the trouble in front.
+    assert escape(c.w.land, c.g, c.h, t, p, away, -away, away).z > CORNER
+}
+
+// How near a hunter coming against the wind gets before the hind runs.
+fn stalk(sneaking: bool, speed: f32, noise: f32) -> f32 {
+    let mut c = country(0)
+    let i = bring(mut c, HIND, vec2(30.0, 30.0), vec2(0.0, 1.0))
+    c.g.eye = c.w.animals[i].p + vec3(45.0, 1.7, 0.0)
+    c.g.sneaking = sneaking
+    c.g.noise = noise
+    let mut far = 45.0
+    while far > 2.0 && c.w.animals[i].mode != Mode.Flight {
+        let toward = unit(c.w.animals[i].p.xz - c.g.eye.xz, vec2(1.0, 0.0))
+        elapse(mut c, fair(12.0), toward * speed, 0.1)
+        far = (c.w.animals[i].p.xz - c.g.eye.xz).len()
+    }
+    far
+}
+
+test "a crouched hunter gets within a spear's throw and a running one does not" {
+    let crouched = stalk(true, 1.6, 0.1)
+    let running = stalk(false, 7.0, 1.0)
+    assert crouched < 16.0 && running > 24.0
+}
+
+test "hungry wolves bring down a deer and eat" {
+    let mut c = country(0)
+    c.g.creative = true
+    let mut fed = false
+    for k in 0..420 {
+        for i in 0usize..24usize {
+            if c.w.animals[i].form == WOLF {
+                c.w.animals[i].hunger = max(c.w.animals[i].hunger, 0.7)
+            }
+            fed = fed || c.w.animals[i].form == WOLF && c.w.animals[i].act == FEED
+        }
+        if fed {
+            break
+        }
+        elapse(mut c, fair(23.0), vec2(0.0), 1.0)
+    }
+    assert fed
+}
+
+test "a blow to the chest does what a blow to the leg does not" {
+    for leg in 0..2 {
+        let mut w = vacant()
+        w.animals[0] = newborn(HIND)
+        let chest = vec3(0.3, 0.9, 0.0)
+        let shin = vec3(0.3, 0.3, 0.0)
+        w.targets[0] = Target { a: chest, b: chest, radius: 0.2, vital: 1.7, ..w.targets[0] }
+        w.targets[1] = Target { a: shin, b: shin, radius: 0.06, vital: 0.4, ..w.targets[1] }
+        let y = if leg == 1 {
+            0.3
+        } else {
+            0.9
+        }
+        assert pierce(mut w, vec3(0.3, y, 4.0), vec3(0.3, y, -4.0), 0.6)
+        assert alive(w.animals[0]) == (leg == 1)
+        assert w.animals[0].act == if leg == 1 {
+            FLINCH
+        } else {
+            DEAD
+        }
+        assert !pierce(mut w, vec3(0.3, 0.6, 4.0), vec3(0.3, 0.6, -4.0), 0.6)
+        assert leg == 0 || w.animals[0].bleed > 0.0 && w.animals[0].blow.z < 0.0
+    }
+}
+
+test "a swing starts from the eyes, crouched or not" {
+    for crouched in 0..2 {
+        let g = Game { selected: 1, crouch: vec2(crouched.to_f32(), 0.0), ..fresh() }
+        let mut w = vacant()
+        let at = view(g) - vec3(0.0, 0.0, 2.0)
+        w.animals[0] = Animal { p: at - vec3(0.0, 0.2, 0.0), ..newborn(HARE) }
+        w.targets[0] = Target { a: at, b: at, radius: 0.1, vital: 1.0, ..w.targets[0] }
+        for _ in 0..30 {
+            let mut input = Input { mine: true, ..idle() }
+            fight(mut w, g, mut input, 0.02)
+        }
+        assert w.animals[0].health < 1.0
+    }
+}
+
+test "a region keeps its animals for a while and its carcasses for longer" {
+    let mut c = country(0)
+    let i = c.w.bands[0].first
+    let dead = Animal { health: 0.0, meat: 5.0, clock: 100.0, act: DEAD, ..c.w.animals[i] }
+    c.w.animals[i] = dead
+    let before = c.w.animals
+    let mut kept = [0.0; RECORD]
+    record(c.w, mut kept)
+    let hours = [0.1, 8.0]
+    for k in 0usize..2usize {
+        reset(mut c.w, c.g, c.h, c.trees[0usize..c.total], kept, hours[k], false)
+        let a = c.w.animals[i]
+        assert a.seed == dead.seed && a.p == dead.p && a.meat == 5.0 && a.clock > 100.0
+        for j in 0usize..24usize {
+            let b = before[j]
+            let now = c.w.animals[j]
+            let stayed = alive(now) && now.seed == b.seed && now.p == b.p
+            assert !alive(b) || stayed == (k == 0usize)
+        }
+    }
+    // A damaged record is no reason to refuse the save or to break.
+    kept[4] = 1000.0
+    reset(mut c.w, c.g, c.h, c.trees[0usize..c.total], kept, 0.0, false)
+    assert abs(c.w.animals[i].p.x) < 190.0
+}
+
+test "a pack follows over the border and nobody else turns up in view" {
+    let mut c = country(0)
+    let far = ground(c.h, -191.0, 40.0)
+    c.g.eye = vec3(-191.0, far + 1.68, 40.0)
+    c.g.yaw = 1.5708
+    let first = c.w.bands[2].first
+    let hunter = Animal { band: 2usize, mode: Mode.Circle, threat: PLAYER, ..newborn(WOLF) }
+    for k in 0usize..3usize {
+        c.w.animals[first + k] = Animal { seed: 500u32 + k.to_u32(), ..hunter }
+    }
+    c.w.bands[2].size = 3usize
+    c.w.bands[2].errand = Errand.Harry
+    reset(mut c.w, c.g, c.h, c.trees[0usize..c.total], c.h[0usize..0usize], 0.0, true)
+    assert c.w.bands[2].size == 3usize && c.w.bands[2].errand == Errand.Harry
+    for i in 0usize..24usize {
+        let a = c.w.animals[i]
+        assert a.form == 0 || !watched(c.w, c.h, a.p) || (a.p.xz - c.g.eye.xz).len() > 62.0
+        assert i < first || i > first + 2usize || a.seed >= 500u32 && (a.p - c.g.eye).len() < 40.0
+    }
+}
+
+test "a parry needs the right moment and a raised pick only softens" {
+    let g = Game { selected: 1, ..fresh() }
+    let delays = [0.2, 0.7, 0.0]
+    let losses = [0.0, 0.05, 0.157]
+    for k in 0usize..3usize {
+        let mut w = vacant()
+        w.animals[0] = newborn(WOLF)
+        let mut t = 0.0
+        while t < delays[k] {
+            let mut input = Input { place: true, ..idle() }
+            defend(mut w, g, mut input, 0.01)
+            t += 0.01
+        }
+        // The attacker comes from the front, travelling south.
+        suffer(mut w, 0usize, vec2(0.0, 1.0))
+        assert abs(1.0 - w.health - losses[k]) < 0.002
+        assert (w.animals[0].stun > 0.0) == (k == 0usize)
+    }
+}
+
+test "fire keeps a hungry pack from someone it would attack in the dark" {
+    // Near, and as far off as a pack takes an interest.
+    for n in 0..4 {
+        let lit = n % 2
+        let mut c = country(0)
+        if lit == 1 {
+            let x = c.g.eye.x.floor().trunc_i32()
+            let z = c.g.eye.z.floor().trunc_i32() + 2
+            let y = ground(c.h, x.to_f32(), z.to_f32()).ceil().trunc_i32()
+            c.g.blocks[0] = Block { x, y, z, kind: 8 }
+            c.g.count = 1
+        }
+        let night = Moment { daylight: 0.0, ..fair(23.5) }
+        // Nothing has scared this pack lately, so only the fire can hold it.
+        c.w.bands[2].cowed = 0.0
+        let mut worst = 1.0
+        for k in 0..240 {
+            let band = c.w.bands[2]
+            for i in band.first..band.first + band.size {
+                c.w.animals[i].hunger = 1.0
+                // The pack knows where to look.
+                if k == 0 {
+                    c.w.animals[i].fright = 0.4
+                    c.w.animals[i].threat = PLAYER
+                    let far = 28.0 + 8.0 * (n - lit).to_f32() + 2.0 * (i - band.first).to_f32()
+                    let at = footed(c.w, c.g, c.h, i, c.g.eye.xz + vec2(0.0, far))
+                    c.w.animals[i].p = vec3(at.x, ground(c.h, at.x, at.y), at.y)
+                }
+            }
+            elapse(mut c, night, vec2(0.0), 0.5)
+            worst = min(worst, c.w.health)
+        }
+        assert (worst < 0.9) == (lit == 0)
+    }
+}
+
+test "a pack is heard well before it bites" {
+    let night = Moment { daylight: 0.0, ..fair(23.5) }
+    let dt = 0.033
+    for n in 0..3 {
+        let mut c = country(0)
+        c.w.bands[2].cowed = 0.0
+        let band = c.w.bands[2]
+        for i in band.first..band.first + band.size {
+            let far = 13.0 + 12.0 * n.to_f32() + 2.0 * (i - band.first).to_f32()
+            let at = footed(c.w, c.g, c.h, i, c.g.eye.xz + vec2(0.0, far))
+            let p = vec3(at.x, ground(c.h, at.x, at.y), at.y)
+            // They were in the middle of a song.
+            c.w.animals[i] = Animal {
+                p,
+                hunger: 1.0,
+                fright: 0.4,
+                threat: PLAYER,
+                calling: 6.0,
+                ..c.w.animals[i],
+            }
+        }
+        let mut now = 0.0
+        let mut heard = 1000.0
+        while c.w.health == 1.0 && now < 60.0 {
+            let mut input = idle()
+            tick(mut c.w, c.g, c.h, mut input, dt, night, false)
+            for call in c.w.calls.cues[0usize..c.w.calls.pending] {
+                if call.id == GROWL && (call.at - c.g.eye).len() < 18.0 {
+                    heard = min(heard, now)
+                }
+            }
+            c.w.calls.pending = 0usize
+            now += dt
+        }
+        assert c.w.health < 1.0 && now - heard > 5.0
+    }
+}
+
+test "a boar's charge misses whoever steps aside" {
+    for nimble in 0..2 {
+        let mut c = country(0)
+        let i = bring(mut c, BOAR, vec2(30.0, 30.0), vec2(0.0, 1.0))
+        let from = c.w.animals[i].p
+        c.g.eye = from + vec3(0.0, 1.7, 5.5)
+        c.g.grounded = true
+        c.w.animals[i].fright = 0.9
+        c.w.animals[i].threat = PLAYER
+        let mut hurt = false
+        for k in 0..240 {
+            let a = c.w.animals[i]
+            let rushing = a.mode == Mode.Charge && a.speed > 2.0
+            let aside = if nimble == 1 && rushing {
+                vec2(5.0, 0.0)
+            } else {
+                vec2(0.0)
+            }
+            elapse(mut c, fair(12.0), aside, 0.04)
+            hurt = hurt || c.w.health < 0.95
+        }
+        assert hurt == (nimble == 0)
+    }
+}
+
+test "nobody stands inside another body, and what lies there stays" {
+    let mut c = country(0)
+    let i = bring(mut c, STAG, vec2(30.0, 30.0), vec2(0.0, 1.0))
+    let fallen = c.w.animals[i].p
+    c.w.animals[i].health = 0.0
+    let j = i + 1usize
+    c.w.bands[0].size = 2usize
+    c.w.animals[j] = Animal {
+        p: fallen + vec3(0.1, 0.0, 0.1),
+        dir: vec2(0.0, 1.0),
+        band: 0usize,
+        ..newborn(BOAR),
+    }
+    c.g.eye = fallen + vec3(-0.1, 1.68, 0.3)
+    let mut input = idle()
+    tick(mut c.w, c.g, c.h, mut input, 0.033, fair(12.0), false)
+    let girths = c.w.builds[STAG.to_usize()].girth + c.w.builds[BOAR.to_usize()].girth
+    assert c.w.animals[i].p == fallen
+    assert c.w.animals[j].p.x - fallen.x > 0.99 * girths
+    assert input.shove.x < -0.2 && abs(input.shove.y) < 0.01
+}
+
+test "a swimmer that bleeds to death does not swim on" {
+    let mut c = country(0)
+    let i = bring(mut c, STAG, vec2(-14.0, -134.0), vec2(1.0, 0.0))
+    c.w.animals[i] = Animal { act: SWIM, health: 0.0001, bleed: 1.0, speed: 1.4, ..c.w.animals[i] }
+    c.w.animals[i].p.y = -0.86
+    elapse(mut c, fair(12.0), vec2(0.0), 1.0)
+    assert !alive(c.w.animals[i]) && c.w.animals[i].act == DEAD
+    assert abs(c.w.animals[i].p.y + 0.86) < 0.02
+    // It lies on the water now, and a swimmer who runs into it sets it adrift.
+    let from = c.w.animals[i].p
+    c.g.eye = vec3(from.x, 0.155, from.z + 0.3)
+    c.g.swimming = true
+    let mut input = idle()
+    tick(mut c.w, c.g, c.h, mut input, 0.033, fair(12.0), false)
+    assert input.shove.y > 0.1 && c.w.animals[i].p.z < from.z - 0.01 && c.w.animals[i].p.y == from.y
+    // One who keeps at it moves it along, slowly but at an even speed.
+    c.g.eye.z = from.z + 1.5
+    for k in 0..240 {
+        press(mut c, fair(12.0), 1.0)
+        assert k < 60 || c.g.velocity.z < -0.4 && c.g.velocity.z > -1.2
+    }
+    assert from.z - c.w.animals[i].p.z > 2.0
+}
+
+test "one blow spends a charge, however far it pushes the player" {
+    let mut c = country(0)
+    c.g.eye = vec3(120.0, ground(c.h, 120.0, 90.0) + 1.68, 90.0)
+    let i = bring(mut c, STAG, vec2(120.0, 84.5), vec2(0.0, 1.0))
+    c.w.animals[i].fright = 1.2
+    c.w.animals[i].threat = PLAYER
+    let mut blows = 0
+    for _ in 0..240 {
+        let before = c.w.health
+        press(mut c, fair(18.5), 0.0)
+        if c.w.health < before {
+            blows += 1
+        }
+    }
+    let pushed = c.g.eye.z - 90.0
+    assert blows == 1 && pushed > 0.3 && pushed < 2.5
+    assert c.w.animals[i].mode != Mode.Charge
+}
+
+test "no animal walks where it could not stand, and none is left without a way" {
+    let mut c = country(2)
+    let ways = [vec4(-34.2, 42.9, 0.8, -10.5), vec4(-27.8, 45.8, 7.8, 4.7), vec4(-42.8, 71.4, -1.7, 15.7)]
+    for k in 0usize..3usize {
+        let from = ways[k].xy
+        let p = vec3(from.x, ground(c.h, from.x, from.y), from.y)
+        assert route(mut c.w.land, c.g, c.h, Tread {
+            burrows: false,
+            climb: 0.95,
+            wade: 0.5,
+            swims: false,
+        }, p, ways[k].zw).found
+    }
+    for _ in 0..240 {
+        elapse(mut c, fair(9.0), vec2(0.0), 1.0)
+        for i in 0usize..24usize {
+            let a = c.w.animals[i]
+            assert a.form == 0 || a.health <= 0.0 || a.p.y < 0.2 || steepness(c.h, a.p.xz) < 2.2
+        }
+    }
+}
+
+// Four grown animals of a kind around the player.
+fn company(kind: i32) -> Wild {
+    let mut w = vacant()
+    w.bands[0].kind = kind
+    w.bands[0].size = 4usize
+    for i in 0usize..4usize {
+        w.animals[i] = Animal { luck: 7u32 + 31u32 * i.to_u32(), until: 90.0, ..newborn(kind) }
+    }
+    w
+}
+
+test "one hind warns the herd, and nothing but pain breaks in on her" {
+    let mut w = company(HIND)
+    assert caution(mut w, 0usize)
+    for i in 0usize..4usize {
+        assert !caution(mut w, i)
+    }
+    utter(mut w, 0usize, DEER_GRUNT, 1.0)
+    assert w.calls.pending == 1usize
+    utter(mut w, 0usize, DEER_CRY, 1.0)
+    assert w.calls.pending == 2usize
+}
+
+test "one wolf growls for the pack" {
+    let mut w = company(WOLF)
+    growl(mut w, 2usize, GROWL, 1.0)
+    for i in 0usize..4usize {
+        assert w.animals[i].voice >= 3.0
+    }
+}
+
+test "one wolf opens the song, the others join and it dies away" {
+    let mut w = company(WOLF)
+    let night = Moment { daylight: 0.0, ..fair(23.5) }
+    w.bands[0].chorus = 0.05
+    let mut howls = 0
+    let mut last = 0.0
+    let mut second = 0.0
+    for k in 0..1800 {
+        let now = k.to_f32() * 0.05
+        sing(mut w, 0usize, night, 0.05)
+        for i in 0usize..4usize {
+            chime(mut w, i, 0.05)
+            murmur(mut w, i, 0.05)
+        }
+        for c in w.calls.cues[0usize..w.calls.pending] {
+            if c.id == HOWL {
+                howls += 1
+                last = now
+                if howls == 2 {
+                    second = now
+                }
+            }
+        }
+        w.calls.pending = 0usize
+    }
+    assert howls >= 6 && howls <= 24
+    assert second >= 3.0 && last < 62.0
+    assert w.bands[0].chorus > 200.0
+}
+
+test "a pack that would attack on the shore lets a swimmer go" {
+    let night = Moment { daylight: 0.0, ..fair(23.5) }
+    for afloat in 0..2 {
+        let mut c = country(0)
+        // In up to the knees, or a few steps further and out of their depth.
+        c.g.eye = if afloat == 1 {
+            vec3(0.0, 0.155, -14.5)
+        } else {
+            vec3(0.0, 1.02, -12.0)
+        }
+        c.g.swimming = afloat == 1
+        c.g.breath = 1.0
+        let mut worst = 1.0
+        // A pack often thinks better of it, so it gets several nights ashore.
+        let nights = if afloat == 1 {
+            2
+        } else {
+            16
+        }
+        for k in 0..240 * nights {
+            if worst < 1.0 {
+                break
+            }
+            if k % 240 == 0 {
+                c.w.bands[2].cowed = 0.0
+            }
+            let band = c.w.bands[2]
+            for i in band.first..band.first + band.size {
+                c.w.animals[i].hunger = 1.0
+                if k % 240 == 0 {
+                    c.w.animals[i].fright = 0.4
+                    c.w.animals[i].threat = PLAYER
+                    let at = footed(c.w, c.g, c.h, i, vec2(2.0 * (i - band.first).to_f32(), 4.0))
+                    c.w.animals[i].p = vec3(at.x, ground(c.h, at.x, at.y), at.y)
+                }
+            }
+            elapse(mut c, night, vec2(0.0), 0.5)
+            worst = min(worst, c.w.health)
+        }
+        assert (worst < 1.0) == (afloat == 0)
+        // Only the head shows, and nothing of a diver.
+        c.g.submerged = 1.0
+        elapse(mut c, night, vec2(0.0), 0.1)
+        assert (c.w.you.plain == 0.0) == (afloat == 1)
+    }
+}
+
+test "an animal that swims flees from a swimmer and never fights one" {
+    for form in [STAG, BOAR, BEAR] {
+        for charging in 0..2 {
+            let mut c = country(0)
+            let i = bring(mut c, form, vec2(-14.0, -134.0), vec2(1.0, 0.0))
+            c.w.animals[i] = Animal { act: SWIM, fright: 1.2, threat: PLAYER, ..c.w.animals[i] }
+            c.w.animals[i].p.y = -0.8
+            if charging == 1 {
+                c.w.animals[i].mode = Mode.Charge
+            }
+            c.g.eye = vec3(-11.0, 0.155, -134.0)
+            c.g.swimming = true
+            for k in 0..60 {
+                elapse(mut c, fair(18.5), vec2(0.0), 0.1)
+                let a = c.w.animals[i]
+                assert a.act != STRIKE && a.act != REAR && a.act != THREAT
+                assert k == 0 || a.mode != Mode.Warn && a.mode != Mode.Charge
+            }
+            assert (c.w.animals[i].p - c.g.eye).len() > 6.0
+        }
+    }
+}
+
+test "a pack waits ashore for a swimmer and tires of it" {
+    let night = Moment { daylight: 0.0, ..fair(23.5) }
+    let mut c = country(0)
+    c.g.eye = vec3(0.0, 2.2, -8.0)
+    c.w.bands[2].cowed = 0.0
+    let band = c.w.bands[2]
+    for i in band.first..band.first + band.size {
+        let at = footed(c.w, c.g, c.h, i, vec2(2.0 * (i - band.first).to_f32() - 4.0, 4.0))
+        let p = vec3(at.x, ground(c.h, at.x, at.y), at.y)
+        c.w.animals[i] = Animal { p, hunger: 1.0, fright: 0.4, threat: PLAYER, ..c.w.animals[i] }
+    }
+    elapse(mut c, night, vec2(0.0), 2.0)
+    assert c.w.bands[2].errand == Errand.Harry
+    c.g.eye = vec3(0.0, 0.155, -16.0)
+    c.g.swimming = true
+    c.w.health = 1.0
+    for k in 0..45 {
+        elapse(mut c, night, vec2(0.0), 1.0)
+        assert k > 15 || c.w.bands[2].errand == Errand.Harry
+        for i in band.first..band.first + band.size {
+            assert c.w.animals[i].act != SWIM
+        }
+    }
+    assert c.w.health == 1.0 && c.w.bands[2].errand != Errand.Harry
+}
+
+test "a stalagmite stands in a spider's way" {
+    let c = country(1)
+    let mut count = 0
+    for i in 0usize..147456usize {
+        let d = drip(c.h, vec2((i % 384usize).to_f32(), (i / 384usize).to_f32()) - vec2(192.0))
+        if d.height > 0.0 {
+            count += 1
+            assert footing(c.w.land, c.g, c.h, true, d.at) == NOWHERE
+        }
+    }
+    assert count > 50
+}

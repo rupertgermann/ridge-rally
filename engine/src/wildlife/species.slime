@@ -1,0 +1,334 @@
+//! Temperaments. Bodies and speeds live in the `anatomy` package. This is what
+//! each kind notices, fears, eats and dares.
+
+use anatomy.{STAG, HIND, CALF, WOLF, BOAR, BEAR, FOX, HARE, SPIDER}
+
+use sandbox.{Game}
+
+use crate.valley.{ramp}
+
+use crate.wildlife.being.{Animal, young}
+
+@copy
+pub struct Temper {
+    /// Metres at which it notices a walking person by day, the share of that
+    /// left in the dark, and the cosine of half its field of view.
+    pub sight: f32,
+    pub dark: f32,
+    pub cone: f32,
+    /// Metres at which it hears running feet and smells a person upwind.
+    pub hearing: f32,
+    pub scent: f32,
+    /// How near is too near.
+    pub flight: f32,
+    pub tough: f32,
+    pub rations: f32,
+    /// Grip limits how hard it can corner, spin how fast it turns on the spot.
+    pub accel: f32,
+    pub grip: f32,
+    pub spin: f32,
+    /// Seconds it can keep up a gallop.
+    pub stamina: f32,
+    pub space: f32,
+    /// Reach, force and duration of its strike.
+    pub reach: f32,
+    pub force: f32,
+    pub span: f32,
+    pub wade: f32,
+    pub climb: f32,
+    /// How much cover it likes, from open meadow to deep forest.
+    pub cover: f32,
+}
+
+const DEER: Temper = Temper {
+    sight: 78.0,
+    dark: 0.45,
+    cone: -0.87,
+    hearing: 55.0,
+    scent: 90.0,
+    flight: 27.0,
+    tough: 1.0,
+    rations: 7.0,
+    accel: 5.5,
+    grip: 9.0,
+    spin: 2.2,
+    stamina: 34.0,
+    space: 2.6,
+    reach: 2.1,
+    force: 0.25,
+    span: 0.95,
+    wade: 0.55,
+    climb: 0.95,
+    cover: 0.3,
+}
+
+const CANINE: Temper = Temper {
+    sight: 85.0,
+    dark: 0.8,
+    cone: -0.57,
+    hearing: 80.0,
+    scent: 140.0,
+    flight: 21.0,
+    tough: 0.9,
+    rations: 2.0,
+    accel: 6.0,
+    grip: 11.0,
+    spin: 3.2,
+    stamina: 40.0,
+    space: 1.7,
+    reach: 1.86,
+    force: 0.157,
+    span: 0.98,
+    wade: 0.35,
+    climb: 0.95,
+    cover: 0.5,
+}
+
+pub fn temper(form: i32) -> Temper {
+    match form {
+        HIND => Temper { flight: 30.0, tough: 0.85, rations: 5.0, ..DEER },
+        CALF => Temper { flight: 26.0, tough: 0.5, rations: 2.0, wade: 0.35, space: 1.6, ..DEER },
+        WOLF => CANINE,
+        BOAR => Temper {
+            sight: 28.0,
+            dark: 0.8,
+            cone: -0.64,
+            hearing: 60.0,
+            scent: 120.0,
+            flight: 14.0,
+            tough: 1.25,
+            rations: 6.0,
+            accel: 5.0,
+            grip: 6.0,
+            spin: 2.4,
+            stamina: 20.0,
+            space: 1.5,
+            reach: 1.8,
+            force: 0.23,
+            span: 0.8,
+            wade: 0.35,
+            climb: 0.85,
+            cover: 0.65,
+        },
+        BEAR => Temper {
+            sight: 46.0,
+            dark: 0.6,
+            cone: -0.5,
+            hearing: 60.0,
+            scent: 180.0,
+            flight: 15.0,
+            tough: 3.0,
+            rations: 10.0,
+            accel: 4.2,
+            grip: 7.0,
+            spin: 1.9,
+            stamina: 26.0,
+            space: 3.0,
+            reach: 2.2,
+            force: 0.31,
+            span: 1.2,
+            wade: 0.6,
+            climb: 0.95,
+            cover: 0.45,
+        },
+        FOX => Temper {
+            sight: 45.0,
+            dark: 0.9,
+            hearing: 60.0,
+            scent: 60.0,
+            flight: 19.0,
+            tough: 0.35,
+            rations: 1.0,
+            accel: 8.0,
+            grip: 13.0,
+            spin: 4.0,
+            stamina: 28.0,
+            space: 1.0,
+            reach: 1.0,
+            force: 0.05,
+            span: 0.7,
+            wade: 0.14,
+            cover: 0.25,
+            ..CANINE,
+        },
+        HARE => Temper {
+            sight: 40.0,
+            dark: 0.8,
+            cone: -1.2,
+            hearing: 50.0,
+            scent: 20.0,
+            flight: 7.5,
+            tough: 0.2,
+            rations: 1.0,
+            accel: 12.0,
+            grip: 18.0,
+            spin: 6.0,
+            stamina: 20.0,
+            space: 0.9,
+            reach: 0.5,
+            force: 0.0,
+            span: 0.5,
+            wade: 0.07,
+            climb: 0.95,
+            cover: 0.12,
+        },
+        SPIDER => Temper {
+            sight: 9.0,
+            dark: 1.0,
+            cone: -1.2,
+            hearing: 14.0,
+            scent: 0.0,
+            flight: 0.0,
+            tough: 0.6,
+            rations: 0.0,
+            accel: 9.0,
+            grip: 14.0,
+            spin: 5.0,
+            stamina: 9.0,
+            space: 1.3,
+            reach: 1.54,
+            force: 0.091,
+            span: 0.98,
+            wade: 0.0,
+            climb: 1.6,
+            cover: 0.5,
+        },
+        _ => DEER,
+    }
+}
+
+// Names beyond the nine bodies.
+const ASH_WOLF: i32 = 10
+
+const PIGLET: i32 = 11
+
+const CUB: i32 = 12
+
+/// What the player calls an animal, to be looked up with `name`.
+pub fn label(g: Game, a: Animal) -> i32 {
+    match a.form {
+        WOLF => if g.realm == 2 {
+            ASH_WOLF
+        } else {
+            WOLF
+        },
+        BOAR => if young(a) {
+            PIGLET
+        } else {
+            BOAR
+        },
+        BEAR => if young(a) {
+            CUB
+        } else {
+            BEAR
+        },
+        _ => a.form,
+    }
+}
+
+pub fn name(id: i32) -> str {
+    match id {
+        STAG => "Red deer stag",
+        HIND => "Red deer",
+        CALF => "Red deer calf",
+        WOLF => "Timber wolf",
+        BOAR => "Wild boar",
+        BEAR => "Brown bear",
+        FOX => "Red fox",
+        HARE => "Mountain hare",
+        SPIDER => "Cave spider",
+        ASH_WOLF => "Ash wolf",
+        PIGLET => "Boar piglet",
+        CUB => "Bear cub",
+        _ => "",
+    }
+}
+
+pub fn deer(form: i32) -> bool {
+    form == STAG || form == HIND || form == CALF
+}
+
+// Closeness of the hour to a time of day, around midnight if need be.
+fn around(hour: f32, peak: f32, width: f32) -> f32 {
+    let gap = abs(hour - peak)
+    ramp(width * 1.4, width * 0.6, min(gap, 24.0 - gap))
+}
+
+/// How awake a kind is at an hour, from 0 to 1. Deer stir at dawn and dusk,
+/// boar from dusk on, wolves and foxes by night and bears by day.
+pub fn wakefulness(form: i32, hour: f32) -> f32 {
+    match form {
+        STAG | HIND | CALF => 0.2 + 0.8 * max(around(hour, 6.7, 2.6), around(hour, 19.0, 2.8)),
+        BOAR => 0.08 + 0.92 * max(around(hour, 20.5, 3.6), 0.7 * around(hour, 5.5, 1.7)),
+        BEAR => 0.04 + 0.96 * around(hour, 13.0, 6.3),
+        WOLF | FOX => 0.12 + 0.88 * around(hour, 0.5, 5.6),
+        HARE => 0.15 + 0.85 * max(around(hour, 21.0, 3.0), around(hour, 5.3, 2.3)),
+        _ => 1.0,
+    }
+}
+
+/// How much one kind fears another at sight, from 0 to 1.
+pub fn dread(prey: i32, small: bool, hunter: i32) -> f32 {
+    if hunter == WOLF {
+        return match prey {
+            STAG | HIND | CALF => 1.0,
+            HARE => 0.9,
+            FOX => 0.7,
+            BOAR => if small {
+                1.0
+            } else {
+                0.35
+            },
+            _ => 0.0,
+        }
+    }
+    if hunter == BEAR {
+        return if deer(prey) {
+            0.7
+        } else if prey == BOAR || prey == HARE || prey == FOX {
+            0.55
+        } else {
+            0.0
+        }
+    }
+    if hunter == FOX && prey == HARE {
+        return 1.0
+    }
+    0.0
+}
+
+/// Whether a hunter kills this for a living.
+pub fn edible(hunter: i32, prey: i32, small: bool) -> bool {
+    if hunter == WOLF {
+        return deer(prey) || prey == HARE || prey == BOAR && small
+    }
+    hunter == FOX && prey == HARE
+}
+
+/// Who gives way to whom at a carcass. Zero never comes to one.
+pub fn standing(form: i32) -> i32 {
+    match form {
+        BEAR => 4,
+        WOLF => 3,
+        BOAR => 2,
+        FOX => 1,
+        _ => 0,
+    }
+}
+
+test "every kind keeps its hours" {
+    assert wakefulness(STAG, 6.5) > 0.9 && wakefulness(STAG, 12.5) < 0.3 && wakefulness(STAG, 1.0) < 0.3
+    assert wakefulness(BOAR, 20.0) > 0.9 && wakefulness(BOAR, 12.0) < 0.2
+    assert wakefulness(BEAR, 12.0) > 0.9 && wakefulness(BEAR, 1.0) < 0.1
+    assert wakefulness(WOLF, 23.5) > 0.9 && wakefulness(WOLF, 1.5) > 0.9 && wakefulness(WOLF, 12.0) < 0.2
+}
+
+test "nobody hunts what it does not fear or feed on" {
+    for hunter in 1..10 {
+        for prey in 1..10 {
+            assert !edible(hunter, prey, true) || dread(prey, true, hunter) > 0.5
+        }
+        assert !edible(hunter, hunter, true)
+    }
+    assert !edible(WOLF, BOAR, false) && standing(HIND) == 0
+}

@@ -1,0 +1,209 @@
+//! What a save remembers of the animals: who was there, where and in what
+//! shape. Moods and routes are not kept, since both come back by themselves.
+
+use motion.{STAND, GRAZE, REST, SLEEP, DEAD}
+
+use crate.wildlife.being.{Animal, Band, Errand, Wild, NOBODY, alive, newborn}
+
+use crate.wildlife.flesh.{ROTS}
+
+const FIELDS: usize = 24
+
+const TRAITS: usize = 11
+
+const CROWD: usize = 24
+
+const BANDS: usize = 8
+
+/// Floats that the animals of a region take up in a save.
+pub const RECORD: usize = 664
+
+// Game hours after which the living have gone their way. Carcasses stay where
+// they are.
+const STAY: f32 = 2.0
+
+// Both halves of a seed fit into a float without losing a bit.
+fn split(seed: u32, mut out: [f32]) {
+    out[0] = (seed & 65535u32).to_f32()
+    out[1] = (seed >> 16u32).to_f32()
+}
+
+fn joined(words: [f32]) -> u32 {
+    words[0].trunc_i32().to_u32() | words[1].trunc_i32().to_u32() << 16u32
+}
+
+fn place(mut out: [f32], v: vec3) {
+    out[0] = v.x
+    out[1] = v.y
+    out[2] = v.z
+}
+
+fn placed(d: [f32]) -> vec3 {
+    vec3(d[0], d[1], d[2])
+}
+
+pub fn record(w: Wild, mut out: [f32]) {
+    for b in 0usize..BANDS {
+        let band = w.bands[b]
+        let k = CROWD * FIELDS + b * TRAITS
+        out[k] = band.size.to_f32()
+        out[k + 1usize] = band.goal.x
+        out[k + 2usize] = band.goal.y
+        out[k + 3usize] = band.cowed
+        out[k + 4usize] = band.loss
+        out[k + 5usize] = band.chorus
+        out[k + 6usize] = band.away
+        out[k + 7usize] = band.until
+        out[k + 8usize] = match band.errand {
+            Errand.Bed => 1.0,
+            _ => 0.0,
+        }
+        split(band.luck, mut out[k + 9usize..k + 11usize])
+    }
+    for i in 0usize..CROWD {
+        let a = w.animals[i]
+        let k = i * FIELDS
+        out[k] = a.form.to_f32()
+        split(a.seed, mut out[k + 1usize..k + 3usize])
+        out[k + 3usize] = a.scale
+        place(mut out[k + 4usize..k + 7usize], a.p)
+        out[k + 7usize] = a.dir.x
+        out[k + 8usize] = a.dir.y
+        out[k + 9usize] = a.act.to_f32()
+        out[k + 10usize] = a.clock
+        out[k + 11usize] = a.hunger
+        out[k + 12usize] = a.thirst
+        out[k + 13usize] = a.fatigue
+        out[k + 14usize] = a.health
+        out[k + 15usize] = a.bleed
+        out[k + 16usize] = a.blood
+        place(mut out[k + 17usize..k + 20usize], a.wound)
+        out[k + 20usize] = a.spread
+        out[k + 21usize] = a.meat
+        out[k + 22usize] = a.trust
+        out[k + 23usize] = a.wont
+    }
+}
+
+fn within(v: f32, low: f32, high: f32) -> bool {
+    v >= low && v <= high
+}
+
+fn whole(v: f32, high: f32) -> bool {
+    within(v, 0.0, high) && v == v.floor()
+}
+
+// A damaged record is worth less than fresh animals.
+fn sound(d: [f32]) -> bool {
+    for i in 0usize..RECORD {
+        if !within(d[i], -100000.0, 100000.0) {
+            return false
+        }
+    }
+    for b in 0usize..BANDS {
+        let k = CROWD * FIELDS + b * TRAITS
+        if !whole(d[k], 6.0) || !whole(d[k + 9usize], 65535.0) || !whole(d[k + 10usize], 65535.0) {
+            return false
+        }
+    }
+    for i in 0usize..CROWD {
+        let k = i * FIELDS
+        let there = max(abs(d[k + 4usize]), abs(d[k + 6usize])) < 190.0 && abs(d[k + 5usize]) < 400.0
+        let turned = abs(vec2(d[k + 7usize], d[k + 8usize]).len() - 1.0) < 0.01
+        let fit = within(d[k + 3usize], 0.2, 2.0) && within(d[k + 14usize], -1.0, 1.0)
+        let seeded = whole(d[k + 1usize], 65535.0) && whole(d[k + 2usize], 65535.0)
+        if !whole(d[k], 9.0) || !whole(d[k + 9usize], 17.0) || !seeded || d[k] > 0.0 && !(there && turned && fit) {
+            return false
+        }
+    }
+    true
+}
+
+fn revived(d: [f32], hours: f32) -> Animal {
+    let act = d[9].trunc_i32()
+    let p = placed(d[4usize..7usize])
+    let seed = joined(d[1usize..3usize])
+    let dead = d[14] <= 0.0
+    Animal {
+        seed,
+        luck: seed ^ 91u32,
+        scale: d[3],
+        p,
+        dir: vec2(d[7], d[8]),
+        goal: p.xz,
+        via: p.xz,
+        act: if dead {
+            DEAD
+        } else if act == GRAZE || act == REST || act == SLEEP {
+            act
+        } else {
+            STAND
+        },
+        clock: d[10] + if dead {
+            hours * 90.0
+        } else {
+            0.0
+        },
+        until: 3.0 + 9.0 * d[1] / 65535.0,
+        hunger: d[11],
+        thirst: d[12],
+        fatigue: d[13],
+        health: d[14],
+        bleed: d[15],
+        blood: d[16],
+        wound: placed(d[17usize..20usize]),
+        spread: d[20],
+        meat: d[21],
+        trust: d[22],
+        wont: d[23],
+        ..newborn(d[0].trunc_i32()),
+    }
+}
+
+/// Bring the animals back that a save remembers from `hours` ago. A band that
+/// has moved on in the meantime leaves its place empty.
+pub fn recall(mut w: Wild, d: [f32], hours: f32) {
+    if d.len() < RECORD || !sound(d) {
+        return
+    }
+    let long = hours > STAY
+    for b in 0usize..BANDS {
+        let k = CROWD * FIELDS + b * TRAITS
+        let first = w.bands[b].first
+        let mut left = 0usize
+        for i in first..min(CROWD, first + d[k].trunc_i32().to_usize()) {
+            let a = revived(d[i * FIELDS..(i + 1usize) * FIELDS], hours)
+            if a.form == 0 || alive(a) && long || a.clock > ROTS && !alive(a) {
+                continue
+            }
+            w.animals[i] = Animal { band: b, ..a }
+            left = i + 1usize - first
+        }
+        let resting = d[k + 8usize] > 0.0
+        w.bands[b] = Band {
+            size: left,
+            goal: vec2(d[k + 1usize], d[k + 2usize]),
+            cowed: max(0.0, d[k + 3usize] - hours * 90.0),
+            loss: d[k + 4usize],
+            chorus: d[k + 5usize],
+            away: if long {
+                0.0
+            } else {
+                d[k + 6usize]
+            },
+            until: if resting {
+                d[k + 7usize]
+            } else {
+                12.0
+            },
+            errand: if resting {
+                Errand.Bed
+            } else {
+                Errand.Forage
+            },
+            mark: NOBODY,
+            luck: joined(d[k + 9usize..k + 11usize]),
+            ..w.bands[b],
+        }
+    }
+}

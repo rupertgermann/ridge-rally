@@ -1,0 +1,113 @@
+//! Keeping the player alive: food, wounds, breath and falls. Hunger is a
+//! reason to go hunting, never a countdown.
+
+use cues.{EAT}
+
+use sandbox.{Game, Input}
+
+use crate.wildlife.being.{Wild, NOBODY, say}
+
+use crate.wildlife.combat.{wound}
+
+/// Seconds a full stomach lasts at rest, about half a day.
+const FAST: f32 = 1250.0
+
+const RATION: f32 = 0.36
+
+fn dine(mut w: Wild) {
+    if w.food == 0 {
+        w.notice = 2
+    } else if w.hunger > 0.93 {
+        w.notice = 3
+    } else {
+        w.food -= 1
+        w.hunger = min(1.0, w.hunger + RATION)
+        w.notice = 1
+        say(mut w.calls, EAT, NOBODY, w.you.eye, 0.6, 1.0, 0.0)
+    }
+}
+
+pub fn survive(mut w: Wild, g: Game, input: Input, eat: bool, dt: f32) {
+    w.rest = max(0.0, w.rest - dt)
+    w.hurt = max(0.0, w.hurt - dt * 1.94)
+    if g.creative {
+        w.peak = g.eye.y
+        w.choke = 0.0
+        return
+    }
+    if eat {
+        dine(mut w)
+    }
+    let walking = abs(input.forward) + abs(input.strafe) > 0.1
+    let effort = if g.swimming || input.sprint && walking {
+        2.4
+    } else if walking || input.mine {
+        1.3
+    } else {
+        1.0
+    }
+    w.hunger = max(0.0, w.hunger - effort * dt / FAST)
+    mend(mut w, dt)
+    breathe(mut w, g, dt)
+    fall(mut w, g)
+}
+
+// A well-fed body heals faster, and healing costs food. A starving one wastes
+// away slowly enough to still find something.
+fn mend(mut w: Wild, dt: f32) {
+    if w.hunger <= 0.0 && w.rest == 0.0 {
+        w.notice = 8
+        wound(mut w, 0.05)
+    }
+    if w.hunger > 0.25 && w.rest == 0.0 && w.health < 1.0 {
+        let healed = min(1.0 - w.health, dt * (0.006 + 0.012 * w.hunger))
+        w.health += healed
+        w.hunger -= 0.22 * healed
+    }
+}
+
+// Empty lungs hurt a little at a time. A healthy swimmer has a quarter of a
+// minute left to reach the air.
+fn breathe(mut w: Wild, g: Game, dt: f32) {
+    if g.breath > 0.0 {
+        w.choke = 0.0
+        return
+    }
+    w.choke += dt
+    if w.choke > 1.3 {
+        w.choke = 0.0
+        wound(mut w, 0.08)
+        w.notice = 7
+    }
+}
+
+fn fall(mut w: Wild, g: Game) {
+    if g.flying || g.swimming || g.gliding {
+        w.peak = g.eye.y
+        return
+    }
+    if !g.grounded {
+        w.peak = max(w.peak, g.eye.y)
+        return
+    }
+    let drop = w.peak - g.eye.y
+    w.peak = g.eye.y
+    if drop > 4.7 {
+        let cushion = if g.stock[19] > 0 {
+            0.53
+        } else {
+            1.0
+        }
+        wound(mut w, (drop - 4.7) * 0.069 * cushion)
+        w.notice = 9
+    }
+}
+
+/// Wake up at home after a defeat, weak, hungry and a ration poorer.
+pub fn rescue(mut w: Wild) {
+    w.health = 0.6
+    w.hunger = clamp(w.hunger, 0.35, 0.6)
+    w.food = max(1, w.food - 1)
+    w.rest = 0.0
+    w.hurt = 0.0
+}

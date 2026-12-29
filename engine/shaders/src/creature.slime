@@ -1,0 +1,727 @@
+//! Animals: a hide skinned to its skeleton on the GPU, thin shells whose
+//! holes line up into a coat of fur, and single guard hairs that break its
+//! outline.
+//!
+//! Fur is lit in the rest pose. The sun, the lamp and the eye are carried
+//! into that pose instead, so a hair stays fixed to the hide however it bends.
+
+use light.{
+    Frame,
+    sat,
+    ramp,
+    blend,
+    bell,
+    positive,
+    project_light,
+    ridge_light,
+    sunlight,
+    bounce,
+    earthlight,
+    lamplight,
+    mist,
+    develop,
+    atmosphere,
+    storm,
+    relief_normal,
+    torchlight,
+    vantage,
+    shear,
+    within,
+    apparent,
+}
+
+/// Texels of bone in a row. The rest of the row describes the individual.
+const ROW: i32 = 120
+
+/// Shells per animal that the instance number can address.
+const SHELLS: u32 = 64u32
+
+/// Guard hairs likewise.
+const HAIRS: u32 = 65536u32
+
+/// Fur length that fills its byte, matched by fauna/src/pack.slime.
+const LONGEST: f32 = 0.16
+
+@copy
+struct Body {
+    x: vec4,
+    y: vec4,
+    z: vec4,
+}
+
+@copy
+pub struct Cast {
+    @builtin(position)
+    clip: vec4,
+}
+
+@copy
+pub struct Bare {
+    @builtin(position)
+    clip: vec4,
+    @location(0)
+    point: vec3,
+    @location(1)
+    root: vec3,
+    @location(2)
+    normal: vec3,
+    @location(3)
+    pigment: vec3,
+    /// The way a horn grows, or the gaze of an eye.
+    @location(4)
+    along: vec3,
+    /// The crown of the head, for an eye that lies level.
+    @location(5)
+    up: vec3,
+    @location(6)
+    open: f32,
+    @location(7)
+    @interpolate(flat)
+    tag: vec2,
+    /// Light from the ground around it, on a surface that faces down.
+    @location(8)
+    earth: vec3,
+}
+
+@copy
+pub struct Fur {
+    @builtin(position)
+    clip: vec4,
+    /// Position on the resting hide, and height within the coat.
+    @location(0)
+    root: vec4,
+    @location(1)
+    normal: vec4,
+    /// Lean of the tips, and length of the coat in metres.
+    @location(2)
+    bend: vec4,
+    /// Pigment, and how much blood has reached it.
+    @location(3)
+    pigment: vec4,
+    /// Direction to the sun, and how much of it arrives.
+    @location(4)
+    sun: vec4,
+    /// Direction to the eye, and how much of the light reaches it.
+    @location(5)
+    view: vec4,
+    /// Light from the sky, and how wet the coat is.
+    @location(6)
+    sky: vec4,
+    /// Light of the lamps, and how far inside this pass the point lies.
+    @location(7)
+    lamp: vec4,
+    /// Light that the air adds. Then position across a single hair, or 1 for
+    /// the solid skin beneath the shells.
+    @location(8)
+    haze: vec4,
+    /// Agouti banding, spacing of the hairs and of their locks, and row.
+    @location(9)
+    @interpolate(flat)
+    breed: vec4,
+    /// Light the player carries. It comes from the eye.
+    @location(10)
+    torch: vec3,
+}
+
+fn body(bones: texture2d<f32>, row: i32, joint: vec4, weight: vec4) -> Body {
+    let shares = [weight.x, weight.y, weight.z, 1.0 - weight.x - weight.y - weight.z]
+    let ids = [joint.x, joint.y, joint.z, joint.w]
+    let mut b = Body { x: vec4(0.0), y: vec4(0.0), z: vec4(0.0) }
+    for i in 0..4 {
+        if shares[i] > 0.002 {
+            let c = ids[i].trunc_i32() * 3
+            b.x += bones.load(vec2i(c, row), 0) * shares[i]
+            b.y += bones.load(vec2i(c + 1, row), 0) * shares[i]
+            b.z += bones.load(vec2i(c + 2, row), 0) * shares[i]
+        }
+    }
+    b
+}
+
+fn carry(b: Body, p: vec3) -> vec3 {
+    vec3(dot(b.x, vec4(p, 1.0)), dot(b.y, vec4(p, 1.0)), dot(b.z, vec4(p, 1.0)))
+}
+
+fn turn(b: Body, v: vec3) -> vec3 {
+    vec3(dot(b.x.xyz, v), dot(b.y.xyz, v), dot(b.z.xyz, v))
+}
+
+// Back into the rest pose.
+fn rest(b: Body, v: vec3) -> vec3 {
+    b.x.xyz * v.x + b.y.xyz * v.y + b.z.xyz * v.z
+}
+
+fn project(f: Frame, p: vec3) -> vec4 {
+    let v = apparent(f, p)
+    let z = dot(v, f.front.xyz)
+    vec4(dot(v, f.east.xyz) * f.east.w, dot(v, f.up.xyz) * f.up.w, z - 0.14, z)
+}
+
+fn sight(f: Frame, p: vec3) -> vec3 {
+    p - vantage(f)
+}
+
+@gpu(vertex)
+pub fn drape(@location(0) p: vec3, @location(1) n: vec3, @location(2) joint: vec4, @location(3) weight: vec4, @location(4) coat: vec4, @builtin(instance_index) id: u32, @binding(0, 0) @uniform f: Frame, @binding(0, 11) bones: texture2d<f32>) -> Cast {
+    let b = body(bones, (id / SHELLS).to_i32(), joint, weight)
+    // The thick of the coat stops the sun, its tips do not.
+    let w = carry(b, p) + turn(b, n) * (coat.w * coat.w * LONGEST * 0.4)
+    let light = if f.center.w > 0.0 {
+        ridge_light(f, w)
+    } else {
+        project_light(f, w)
+    }
+    Cast { clip: vec4(light, 1.0) }
+}
+
+@gpu(fragment)
+pub fn shadow(v: Cast) -> @location(0) vec4 {
+    vec4(1.0)
+}
+
+@gpu(vertex)
+pub fn skin(@location(0) p: vec3, @location(1) n: vec3, @location(2) joint: vec4, @location(3) weight: vec4, @location(4) coat: vec4, @location(5) lay: vec3, @location(6) kind: f32, @builtin(instance_index) id: u32, @binding(0, 0) @uniform f: Frame, @binding(0, 11) bones: texture2d<f32>, @binding(0, 13) ridges: texture2d<f32>) -> Bare {
+    let row = (id / SHELLS).to_i32()
+    let b = body(bones, row, joint, weight)
+    let w = shear(f, carry(b, p), vec3(0.0, 1.0, 0.0))
+    Bare {
+        clip: project(f, w),
+        point: w,
+        root: p,
+        normal: turn(b, n),
+        pigment: coat.xyz * coat.xyz * bones.load(vec2i(ROW, row), 0).xyz,
+        along: turn(b, lay),
+        up: turn(b, vec3(0.0, 1.0, 0.0)),
+        open: mix(0.32, 1.0, weight.w),
+        tag: vec2(kind, row.to_f32()),
+        earth: soil(f, bones, row, -1.0) * peaks(f, w, ridges),
+    }
+}
+
+// Light that the ground around an animal throws up at it.
+fn soil(f: Frame, bones: texture2d<f32>, row: i32, y: f32) -> vec3 {
+    earthlight(f, bones.load(vec2i(ROW + 14, row), 0).xyz, y)
+}
+
+fn lit(depth: texture2d<f32>, cell: vec2i, z: f32) -> f32 {
+    if z <= depth.load(cell, 0).x {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+// Whether the sun stands above the mountains.
+fn peaks(f: Frame, p: vec3, ridges: texture2d<f32>) -> f32 {
+    let far = ridge_light(f, p)
+    let at = (far.xy * 0.5 + vec2(0.5)) / f.high.w
+    lit(ridges, vec2i(at.x.trunc_i32(), at.y.trunc_i32()), 0.475 + far.z * 0.5)
+}
+
+// Shadows of all that stands near, for a vertex, where the comparison samplers
+// of a fragment do not exist. The hide is finer than the shadow map, so
+// nothing is lost.
+fn sunshine(f: Frame, p: vec3, near: texture2d<f32>) -> f32 {
+    let l = project_light(f, p)
+    if max(abs(l.x), abs(l.y)) > 0.99 {
+        return 1.0
+    }
+    let q = (l.xy * 0.5 + vec2(0.5)) / f.high.w - vec2(0.5)
+    let c = vec2i(q.x.trunc_i32(), q.y.trunc_i32())
+    let z = 0.49985 + l.z * 0.5
+    let low = mix(lit(near, c, z), lit(near, c + vec2i(1, 0), z), fract(q.x))
+    let high = mix(lit(near, c + vec2i(0, 1), z), lit(near, c + vec2i(1, 1), z), fract(q.x))
+    mix(low, high, fract(q.y))
+}
+
+// Direction from which lamps light a point, as long as they are bright.
+fn lamps(f: Frame, p: vec3) -> vec3 {
+    let a = f.lantern.xyz - p
+    let b = f.lantern_b.xyz - p
+    let toward = a * (f.lantern.w / (0.64 + dot(a, a))) + b * (f.lantern_b.w / (0.64 + dot(b, b)))
+    toward / max(0.0001, toward.len()) * lamplight(f, p).x
+}
+
+// Everything a hair needs that varies slowly over the hide.
+fn dress(f: Frame, b: Body, at: vec3, root: vec4, n: vec3, bend: vec3, length: f32, coat: vec4, weight: vec4, row: i32, across: f32, bones: texture2d<f32>, near: texture2d<f32>, ridges: texture2d<f32>) -> Fur {
+    let w = shear(f, at, vec3(0.0, 1.0, 0.0))
+    let state = bones.load(vec2i(ROW + 1, row), 0)
+    let wound = bones.load(vec2i(ROW + 2, row), 0)
+    let normal = turn(b, n).normalize()
+    let d = sight(f, w)
+    let haze = mist(f, vec3(0.0), w, d)
+    let ridge = peaks(f, w, ridges)
+    // The map holds the thick of the coat, which must not shade itself.
+    let sun = ridge * sunshine(f, w + normal * (0.03 + 0.4 * length), near) * (1.0 - 0.94 * storm(f))
+    let lamp = lamps(f, w)
+    let glow = lamp.len()
+    // Blood runs down from a wound and wets the coat.
+    let run = root.xyz - wound.xyz
+    let fall = vec3(run.x, run.y * mix(0.36, 1.0, ramp(-0.02, 0.02, run.y)), run.z)
+    let blood = state.y * ramp(wound.w, 0.0, fall.len())
+    Fur {
+        clip: project(f, w),
+        root,
+        normal: vec4(n, mix(0.4, 1.0, weight.w)),
+        bend: vec4(bend, length),
+        pigment: vec4(coat.xyz * coat.xyz * bones.load(vec2i(ROW, row), 0).xyz, blood),
+        sun: vec4(rest(b, f.sun.xyz).normalize(), sun),
+        view: vec4(rest(b, -d).normalize(), mist(f, vec3(1.0), w, d).x - haze.x),
+        sky: vec4(bounce(f, normal.y) + soil(f, bones, row, normal.y) * ridge, max(max(state.x, blood), ramp(0.0, 0.05, 0.02 - w.y))),
+        lamp: vec4(rest(b, lamp) * (glow / max(0.0001, rest(b, lamp).len())), within(f, w)),
+        haze: vec4(haze, across),
+        breed: bones.load(vec2i(ROW + 5, row), 0),
+        torch: torchlight(f, d, 1.0),
+    }
+}
+
+// Hair leaves the skin steeply. Then its own weight, the wind and the speed
+// of the animal lay it over.
+fn drag(f: Frame, p: vec3, velocity: vec3) -> vec3 {
+    let gust = sin(f.eye.w * 4.7 + p.x * 3.1 + p.z * 2.3) * f.climate.z
+    vec3(f.bolt.x, 0.0, f.bolt.y) * (0.21 * f.climate.z + 0.16 * gust) - velocity * 0.055 - vec3(0.0, 0.16, 0.0)
+}
+
+fn rise(t: f32) -> f32 {
+    t * (1.0 - 0.42 * t)
+}
+
+fn slump(t: f32) -> f32 {
+    0.72 * t * t
+}
+
+@gpu(vertex)
+pub fn pelt(@location(0) p: vec3, @location(1) n: vec3, @location(2) joint: vec4, @location(3) weight: vec4, @location(4) coat: vec4, @location(5) lay: vec3, @builtin(instance_index) id: u32, @binding(0, 0) @uniform f: Frame, @binding(0, 11) bones: texture2d<f32>, @binding(0, 12) near: texture2d<f32>, @binding(0, 13) ridges: texture2d<f32>) -> Fur {
+    let row = (id / SHELLS).to_i32()
+    let b = body(bones, row, joint, weight)
+    let count = bones.load(vec2i(ROW + 4, row), 0).x
+    let motion = bones.load(vec2i(ROW + 3, row), 0)
+    // Reflections and distant animals are a single skin near the top of the
+    // coat, so the silhouette keeps its fur.
+    let base = if f.pixel.z == 0.0 {
+        0.8
+    } else {
+        bones.load(vec2i(ROW + 1, row), 0).w
+    }
+    // The outermost shell comes first, so that it hides the ones beneath it
+    // before they are shaded. Instance 0 is the skin itself.
+    let shell = id % SHELLS
+    let height = if shell == 0u32 {
+        0.0
+    } else {
+        (ceil(count) + 1.0 - shell.to_f32()) / count
+    }
+    let t = max(base, height)
+    let foot = carry(b, p)
+    let bend = turn(b, lay).normalize() * 0.86 + drag(f, foot, motion.xyz)
+    let length = coat.w * coat.w * LONGEST * motion.w
+    let w = foot + (turn(b, n).normalize() * rise(t) + bend * slump(t)) * length
+    let solid = if shell == 0u32 {
+        1.0
+    } else {
+        0.0
+    }
+    dress(f, b, w, vec4(p, t), n, rest(b, bend), length, coat, weight, row, solid, bones, near, ridges)
+}
+
+// Three random numbers for a cell of space.
+fn toss(p: vec3) -> vec3 {
+    let a = fract(p * vec3(0.1031, 0.103, 0.0973))
+    let b = a + vec3(dot(a, a.yxz + vec3(33.33)))
+    fract((b.xxy + b.yxx) * b.zyx)
+}
+
+@copy
+struct Lock {
+    /// Along the hide to the middle of the lock, in units of its spacing.
+    away: vec3,
+    dice: vec3,
+}
+
+// Points scattered evenly through space, seen from the hide that passes
+// between them: measured along the surface, they give the same density in
+// every direction, with no grid to show through. The scatter is as wide as
+// it can be while the nearest point is always one of the eight.
+fn lock(q: vec3, n: vec3) -> Lock {
+    let base = floor(q - vec3(0.5))
+    let mut near = 9.0
+    let mut best = Lock { away: vec3(0.0), dice: vec3(0.5) }
+    for i in 0u32..8u32 {
+        let cell = base + vec3((i & 1u32).to_f32(), (i >> 1u32 & 1u32).to_f32(), (i >> 2u32).to_f32())
+        let dice = toss(cell)
+        let v = cell + vec3(0.13) + dice * 0.74 - q
+        let d = dot(v, v)
+        if d < near {
+            near = d
+            best = Lock { away: v - n * dot(v, n), dice }
+        }
+    }
+    best
+}
+
+@copy
+struct Hair {
+    /// Distance inside the edge of the hair, in units of the spacing.
+    depth: f32,
+    /// Position along the hair, and its random numbers.
+    along: f32,
+    dice: vec3,
+}
+
+// The hair that stands nearest at height `t`, where hairs run along `comb`: a
+// slanted hair cuts a shell in a streak. Six in ten are soft underfur that
+// ends half way up. The rest are guard hairs.
+fn hair_at(q: vec3, n: vec3, comb: vec3, t: f32) -> Hair {
+    let base = floor(q - vec3(0.5))
+    let mut best = Hair { depth: -1.0, along: t, dice: vec3(0.62, 0.5, 0.5) }
+    for i in 0u32..8u32 {
+        let cell = base + vec3((i & 1u32).to_f32(), (i >> 1u32 & 1u32).to_f32(), (i >> 2u32).to_f32())
+        let dice = toss(cell)
+        let v = cell + dice - q
+        let h = dot(v, n)
+        let flat = v - n * h
+        let across = flat - comb * (0.55 * dot(flat, comb))
+        let part = fract(dice.x * 7.31 + dice.y * 3.97)
+        let tall = if part < 0.6 {
+            0.4 + 0.45 * part
+        } else {
+            0.4 + 0.6 * part
+        }
+        let along = t / tall
+        let width = 0.48 * (1.0 - along * along * along * along) * ramp(0.42, 0.24, abs(h))
+        let depth = width - across.len()
+        if along < 1.0 && depth > best.depth {
+            best = Hair { depth, along, dice: vec3(part, dice.y, dice.z) }
+        }
+    }
+    best
+}
+
+// How much a coat hides what is beneath it: a short one cannot shade itself.
+fn thickness(length: f32) -> f32 {
+    ramp(0.001, 0.014, length)
+}
+
+// Light scattered by one hair. `along` is its direction, `t` its height in
+// the coat, `tone` a random number that keeps neighbours from shining as one.
+fn strand_light(v: Fur, along: vec3, toward: vec3, color: vec3, t: f32, tone: f32, thick: f32) -> vec3 {
+    let n = v.normal.xyz
+    let view = v.view.xyz
+    let wet = v.sky.w
+    let facing = dot(n, toward)
+    // The light has to cross the coat above this point at a slant.
+    let cover = (1.0 - t) * mix(0.8, 1.5 - 0.4 * wet, thick) / (positive(facing) + 0.24)
+    let reach = bell(cover) * ramp(-0.42, 0.2, facing)
+    let a = dot(along, toward)
+    let diffuse = sqrt(positive(1.0 - a * a)) * mix(0.62, 1.0, sat(facing))
+    // Scales tilt the first reflection to the root and the one that has
+    // crossed the hair, and taken its colour, to the tip.
+    let half = (toward + view).normalize()
+    let b = dot(along, half)
+    let first = b + 0.1 + 0.09 * (tone - 0.5)
+    let second = b - 0.16 + 0.22 * (tone - 0.5)
+    let shine = pow(sqrt(positive(1.0 - first * first)), mix(70.0, 190.0, wet)) * mix(0.04, 0.34, wet)
+    let glow = pow(sqrt(positive(1.0 - second * second)), 26.0) * 0.14
+    let dye = vec3(sqrt(color.x), sqrt(color.y), sqrt(color.z))
+    // From behind, the edge of the coat lights up.
+    let behind = pow(positive(-dot(view, toward)), 3.0) * (1.0 - sat(abs(dot(n, view)))) * t
+    color * (diffuse * reach * 1.25) + (vec3(shine) + dye * glow) * (reach * t) + dye * (behind * 0.95)
+}
+
+// Finish a point of the coat from the hair that covers it.
+fn finish_hair(f: Frame, v: Fur, along: vec3, color: vec3, t: f32, tone: f32, thick: f32) -> vec3 {
+    let wet = v.sky.w
+    let open = v.normal.w
+    // Pale fur passes light on from hair to hair, dark fur swallows it.
+    let bright = dot(color, vec3(0.3, 0.5, 0.2))
+    let depth = pow(mix(0.5, 0.35, thick) + mix(0.5, 0.65, thick) * t, 1.1 - 0.8 * sat(bright * 1.6))
+    let grazing = pow(1.0 - sat(abs(dot(v.normal.xyz, v.view.xyz))), 3.0)
+    let ambient = v.sky.xyz * (open * depth) * 2.6
+    // Wet locks mirror the sky along their ridges.
+    let ridge = dot(along, (v.view.xyz + vec3(0.0, 1.0, 0.0)).normalize())
+    let sheen = pow(sqrt(positive(1.0 - ridge * ridge)), 48.0) * wet * tone
+    let fuzz = v.sky.xyz * ((0.05 * grazing + 0.3 * sheen) * open * t)
+    let glow = v.lamp.xyz.len()
+    let lamp = strand_light(v, along, v.lamp.xyz / max(0.0001, glow), color, t, tone, thick)
+    let sun = strand_light(v, along, v.sun.xyz, color, t, tone, thick)
+    let light = color * ambient + fuzz + f.source.xyz * (sun * v.sun.w) + vec3(1.0, 0.42, 0.085) * (lamp * glow) + v.torch * strand_light(v, along, v.view.xyz, color, t, tone, thick)
+    develop(light * v.view.w + v.haze.xyz)
+}
+
+// Colour along one hair: pale underfur, then a guard hair with the pale band
+// and dark tip that make a coat look grizzled. `patch` is a random number
+// that decides how readily blood clings here.
+fn dye(v: Fur, along: f32, dice: vec3, patch: f32) -> vec3 {
+    let guard = ramp(0.55, 0.65, dice.x)
+    let ring = ramp(0.52, 0.66, along) * ramp(0.9, 0.8, along)
+    let tip = ramp(0.84, 0.95, along)
+    let grizzle = 1.0 + v.breed.x * guard * (0.75 * ring - 0.5 * tip - 0.12)
+    let base = v.pigment.xyz * ((0.8 + 0.4 * dice.y) * grizzle)
+    let gray = dot(base, vec3(0.3, 0.5, 0.2))
+    let soft = blend(base, vec3(gray * 1.1), 0.2 * (1.0 - guard))
+    let dark = soft * mix(1.0, 0.52, v.sky.w)
+    blend(dark, vec3(0.055, 0.003, 0.002), 0.94 * ramp(0.12, 0.45, v.pigment.w * (0.3 + 1.4 * patch)))
+}
+
+// Break the few steps of coverage that a pixel has into fine noise.
+fn dither(xy: vec2, seed: f32) -> f32 {
+    fract(52.982918 * fract(dot(xy + vec2(5.588 * seed), vec2(0.06711056, 0.00583715)))) - 0.5
+}
+
+@gpu(fragment)
+pub fn fur(v: Fur, @binding(0, 0) @uniform f: Frame) -> @location(0) vec4 {
+    let root = v.root.xyz
+    let t = v.root.w
+    let footprint = sqrt(cross(dpdx(root), dpdy(root)).len())
+    if v.lamp.w < 0.0 {
+        discard()
+    }
+    let n = v.normal.xyz.normalize()
+    let wet = v.sky.w
+    let spacing = v.breed.z
+    // Hairs of one lock lean on each other towards their tips. A coat has to
+    // be longer than its locks are wide for that.
+    let l = lock(root / spacing, n)
+    let clump = ramp(0.3, 1.5, v.bend.w / spacing) * ramp(0.5, 0.2, footprint / spacing)
+    let pull = (0.28 + 0.45 * wet) * t * clump
+    let gap = ramp(0.2, 0.7, l.away.len()) * clump
+    let sway = (l.dice - n * dot(l.dice, n) - vec3(0.29)) * (v.bend.w * 0.3 * t * t * clump)
+    let q = root - l.away * (spacing * pull / (1.0 - pull)) - sway
+    // Where hairs are finer than pixels, draw fewer and thicker ones. Each
+    // lock changes over at its own distance, so no line sweeps the coat. Up
+    // close a sleek coat has hairs half as thick.
+    let thick = thickness(v.bend.w)
+    let merge = floor(max(log2(footprint * 1.2 / v.breed.y), thick - 1.0) + l.dice.x)
+    let pitch = v.breed.y * exp2(merge)
+    let ends = t * (1.0 + 0.45 * gap)
+    let growth = n * (1.0 - 0.84 * t) + v.bend.xyz * (1.44 * t + 0.12)
+    let h = hair_at(q / pitch, n, growth.normalize(), ends)
+    let alpha = if v.haze.w > 0.5 {
+        1.0
+    } else {
+        // A shell stands for a slice of the coat. The more a ray slants, the
+        // more hair it meets in there.
+        let slant = max(0.25, abs(dot(n, v.view.xyz.normalize())))
+        1.0 - pow(1.0 - sat(0.5 + h.depth * pitch / footprint), 1.0 / slant) + dither(v.clip.xy, t * 61.0) * 0.24
+    }
+    if alpha < 0.125 {
+        discard()
+    }
+    // Thick strands stand for many hairs, whose contrasts average out.
+    let fine = exp2(-positive(merge))
+    let dice = blend(vec3(0.62, 0.5, 0.5), h.dice, fine)
+    let shade = 1.0 - 0.25 * gap * (1.0 - 0.5 * t)
+    let color = dye(v, mix(0.56, h.along, fine), dice, l.dice.y) * (shade * (0.86 + 0.28 * mix(0.5, l.dice.z, clump)))
+    let lean = l.away * (pull * 1.4) + (dice - vec3(0.5)) * 0.22
+    let height = mix(0.42, t, fine)
+    let comb = n * (1.0 - 0.84 * height) + v.bend.xyz * (1.44 * height + 0.12) + lean
+    vec4(finish_hair(f, v, comb.normalize(), color, height, dice.z, thick), alpha)
+}
+
+@gpu(vertex)
+pub fn hair(@location(0) p: vec3, @location(1) n: vec3, @location(2) joint: vec4, @location(3) weight: vec4, @location(4) coat: vec4, @location(5) lay: vec3, @builtin(vertex_index) k: u32, @builtin(instance_index) id: u32, @binding(0, 0) @uniform f: Frame, @binding(0, 11) bones: texture2d<f32>, @binding(0, 12) near: texture2d<f32>, @binding(0, 13) ridges: texture2d<f32>) -> Fur {
+    let row = (id / HAIRS).to_i32()
+    let number = (id % HAIRS).to_f32()
+    let b = body(bones, row, joint, weight)
+    let share = bones.load(vec2i(ROW + 4, row), 0)
+    let motion = bones.load(vec2i(ROW + 3, row), 0)
+    let breed = bones.load(vec2i(ROW + 5, row), 0)
+    let wet = bones.load(vec2i(ROW + 1, row), 0).x
+    let dice = toss(vec3(fract(number * 0.6180339) * 91.0, number * 0.013, floor(number / 97.0)))
+    let foot = carry(b, p)
+    let up = turn(b, n).normalize()
+    let l = lock(p / breed.z, n)
+    let sway = l.dice - n * dot(l.dice, n) - vec3(0.29) + (dice - vec3(0.5)) * 0.7
+    let bend = turn(b, lay).normalize() * 0.86 + drag(f, foot, motion.xyz)
+    let length = coat.w * coat.w * LONGEST * motion.w * (0.72 + 0.4 * dice.x)
+    let t = (k / 2u32).to_f32() * 0.2
+    let side = (k % 2u32).to_f32() * 2.0 - 1.0
+    let gather = turn(b, l.away) * (breed.z * (0.28 + 0.45 * wet) * ramp(0.3, 1.5, length / breed.z))
+    let lean = bend + turn(b, sway) * 0.42
+    let w = foot + (up * rise(t) + lean * slump(t)) * length + gather * t
+    let grow = (up * (1.0 - 0.84 * t) + lean * (1.44 * t)) * length + gather
+    let d = sight(f, w)
+    // A hair never gets thinner than a pixel. It fades instead.
+    let pixel = d.len() * f.pixel.y / f.up.w
+    let radius = share.w * (0.75 + 0.5 * dice.y) * (1.0 - 0.8 * t * t)
+    let wide = max(radius, pixel * 0.62)
+    let across = cross(grow, d).normalize() * (wide * side)
+    let mut v = dress(f, b, w + across, vec4(p, t), n, rest(b, grow).normalize(), length, coat, weight, row, side, bones, near, ridges)
+    let last = sat((share.y - number) / (share.y * 0.12 + 1.0))
+    v.root = vec4(dice, t)
+    v.bend = vec4(v.bend.xyz, radius / wide * last)
+    v
+}
+
+@gpu(fragment)
+pub fn strand(v: Fur, @binding(0, 0) @uniform f: Frame) -> @location(0) vec4 {
+    let t = v.root.w
+    let dice = vec3(0.7 + 0.3 * v.root.x, v.root.y, v.root.z)
+    let alpha = v.bend.w * (1.15 - 0.5 * v.haze.w * v.haze.w) + dither(v.clip.xy, dice.z * 61.0) * 0.24
+    if alpha < 0.125 || v.lamp.w < 0.0 {
+        discard()
+    }
+    vec4(finish_hair(f, v, v.bend.xyz.normalize(), dye(v, t, dice, dice.z), 0.45 + 0.55 * t, dice.z, 1.0), alpha)
+}
+
+// The world as an eye or a wet nose mirrors it: sky, a dark line of trees
+// and the ground.
+fn surroundings(f: Frame, ray: vec3, rock: texture2d<f32>, linear: sampler) -> vec3 {
+    let bearing = ray.xz / max(0.05, ray.xz.len())
+    let trees = 0.09 + 0.19 * rock.sample_level(linear, bearing * 0.31, 2.0).x
+    let overcast = vec3(0.149, 0.191, 0.216) * (0.12 + 0.88 * f.sun.w)
+    let sky = blend(atmosphere(f, ray), overcast, storm(f))
+    let ground = vec3(0.052, 0.05, 0.028) * (0.08 + 0.92 * f.sun.w)
+    let land = blend(ground, vec3(0.008, 0.013, 0.009), ramp(-0.35, 0.05, ray.y))
+    blend(land, sky, ramp(trees - 0.03, trees + 0.03, ray.y)) * (1.0 - 0.96 * f.world.y)
+}
+
+fn mirror(view: vec3, n: vec3) -> vec3 {
+    n * (2.0 * dot(view, n)) - view
+}
+
+fn eye(f: Frame, v: Bare, view: vec3, sh: f32, pupil: f32, shine: f32, rock: texture2d<f32>, linear: sampler) -> vec3 {
+    let n = v.normal.normalize()
+    let gaze = v.along.normalize()
+    let side = cross(gaze, v.up).normalize()
+    let top = cross(side, gaze)
+    // The iris is a disc behind the cornea. Bend the ray and follow it down.
+    let inward = refract(-view, n, 0.75)
+    let depth = positive(dot(n, gaze) - 0.76) / max(0.12, -dot(inward, gaze))
+    let hit = n + inward * depth
+    let x = dot(hit, side) / 0.65
+    let y = dot(hit, top) / 0.65
+    let radius = sqrt(x * x + y * y)
+    let dark = 1.0 - sat(f.sun.w * (1.0 - f.world.y) * (1.0 - 0.6 * storm(f)))
+    let slot = if pupil > 1.5 {
+        vec2(9.0)
+    } else if pupil > 0.5 {
+        vec2(0.66, 0.27 + 0.2 * dark)
+    } else if pupil < -0.5 {
+        vec2(0.13 + 0.42 * dark, 0.6)
+    } else {
+        vec2(0.32 + 0.26 * dark)
+    }
+    let hole = ramp(1.06, 0.94, vec2(x / slot.x, y / slot.y).len())
+    let spoke = vec2(x, y) / max(0.02, radius)
+    let fiber = rock.sample_level(linear, spoke * 0.13 + vec2(radius * 0.021), 0.0)
+    let fleck = rock.sample_level(linear, vec2(x, y) * 0.061, 1.0)
+    let ring = ramp(1.02, 0.8, radius)
+    let collar = 0.75 + 0.5 * ramp(0.72, 0.5, radius)
+    let iris = v.pigment * ((0.45 + 1.5 * fiber.x * fiber.y + 0.5 * fleck.x) * collar * (0.12 + 0.88 * ring))
+    let white = blend(vec3(0.11, 0.075, 0.055), vec3(0.03, 0.016, 0.012), ramp(0.76, 0.6, dot(n, gaze)))
+    // A spider shows no white: its eyes are plain dark lenses.
+    let edge = max(ramp(0.745, 0.775, dot(n, gaze)), ramp(1.5, 1.6, pupil))
+    let ball = blend(white, iris * (1.0 - 0.985 * hole), edge)
+    // The lid shades the top of the eye. The cornea gathers sunlight on the
+    // far side of the iris.
+    let lid = ramp(0.8, 0.1, dot(n, top))
+    let sun = f.sun.xyz
+    let across = vec2(dot(sun, side), dot(sun, top))
+    let gather = sat(0.55 - 0.75 * dot(across, vec2(x, y)))
+    let key = f.source.xyz * (positive(dot(gaze, sun) * 0.7 + 0.3) * sh * mix(positive(dot(n, sun)), 1.5 * gather, edge))
+    let lamp = lamplight(f, v.point)
+    let torch = torchlight(f, sight(f, v.point), positive(dot(n, view)))
+    let light = (bounce(f, n.y) + v.earth * (0.5 - 0.5 * n.y) + lamp + torch) * (v.open * (0.3 + 0.7 * lid)) + key * (0.25 + 0.75 * lid)
+    let facing = sat(dot(view, n))
+    let fresnel = 0.03 + 0.97 * pow(1.0 - facing, 5.0)
+    let glare = surroundings(f, mirror(view, n), rock, linear) * (fresnel * (0.25 + 0.75 * lid) * 2.8)
+    let spec = pow(positive(dot(n, (view + sun).normalize())), 1400.0) * 26.0
+    let to_lamp = lamps(f, v.point)
+    let glow = to_lamp.len()
+    let beam = to_lamp / max(0.0001, glow)
+    let spark = pow(positive(dot(n, (view + beam).normalize())), 900.0) * 7.0
+    // Behind the pupil a mirror sends light back to where it came from.
+    let back = pow(positive(dot(view, beam)), 5.0) * hole * edge * shine * dark
+    let tapetum = if pupil > 0.5 {
+        vec3(0.55, 0.85, 1.0)
+    } else {
+        vec3(0.62, 1.0, 0.4)
+    }
+    ball * light + glare + f.source.xyz * (spec * sh) + vec3(1.0, 0.6, 0.25) * (spark * glow) + tapetum * (back * glow * 2.6) + torch * (pow(facing, 420.0) * 3.0 + tapetum * (hole * edge * shine * pow(positive(dot(gaze, view)), 3.0)))
+}
+
+@copy
+struct Grain {
+    bump: f32,
+    tone: f32,
+    gloss: f32,
+    /// Light that spreads beneath the surface.
+    soft: f32,
+}
+
+fn grain_at(kind: f32, root: vec3, normal: vec3, pigment: vec3, footprint: f32, rock: texture2d<f32>, linear: sampler) -> Grain {
+    let level = max(0.0, log2(max(1.0, footprint * 3100.0)))
+    let speck = rock.sample_level(linear, root.xy * 3.1 + root.z * vec2(1.7, 2.3), level)
+    if kind < 1.5 {
+        // Leather: small pads with damp creases between them. Pale skin, as
+        // inside an ear, is smooth, dry and lets light through.
+        let l = lock(root / 0.0016, normal)
+        let near = ramp(0.0013, 0.0004, footprint)
+        let pad = 1.0 - dot(l.away, l.away) * 1.6
+        let pale = ramp(0.04, 0.13, dot(pigment, vec3(0.3, 0.5, 0.2)))
+        return Grain {
+            bump: 0.00036 * pad * near * (1.0 - 0.85 * pale),
+            tone: mix(0.85, 0.5 + 0.6 * pad, near * (1.0 - 0.7 * pale)) + 0.3 * speck.x,
+            gloss: 0.62 - 0.4 * pale,
+            soft: 0.35 * pale,
+        }
+    }
+    if kind < 3.5 {
+        // Horn: grooves along the growth, faint rings across it.
+        let groove = rock.sample_level(linear, vec2(root.x + root.z * 1.31, root.y * 0.09 + root.z * 0.6) * 5.3, level)
+        return Grain {
+            bump: 0.0011 * groove.x + 0.0004 * speck.y,
+            tone: 0.45 + 0.8 * groove.x + 0.35 * speck.z,
+            gloss: 0.3,
+            soft: 0.0,
+        }
+    }
+    let tone = 0.7 + 0.6 * speck.x
+    if kind < 4.5 {
+        return Grain { bump: 0.0, tone, gloss: 0.7, soft: 0.5 }
+    }
+    if kind < 5.5 {
+        return Grain { bump: 0.0004 * speck.x + 0.0002 * speck.y, tone, gloss: 0.46, soft: 0.0 }
+    }
+    Grain { bump: 0.0, tone, gloss: 0.5, soft: 0.25 }
+}
+
+@gpu(fragment)
+pub fn hide(v: Bare, @binding(0, 0) @uniform f: Frame, @binding(0, 1) rock: texture2d<f32>, @binding(0, 2) linear: sampler, @binding(0, 4) depth: depth_texture2d, @binding(0, 5) tap: comparison_sampler, @binding(0, 9) valley: depth_texture2d, @binding(0, 11) bones: texture2d<f32>) -> @location(0) vec4 {
+    let p = v.point
+    let kind = v.tag.x
+    let row = v.tag.y.trunc_i32()
+    let normal = v.normal.normalize()
+    let footprint = max(dpdx(v.root).len(), dpdy(v.root).len())
+    let state = bones.load(vec2i(ROW + 1, row), 0)
+    let grain = grain_at(kind, v.root, normal, v.pigment, footprint, rock, linear)
+    let n = relief_normal(p, normal, grain.bump)
+    if within(f, p) < 0.0 {
+        discard()
+    }
+    let d = sight(f, p)
+    let view = -d.normalize()
+    let sh = sunlight(f, p + normal * 0.03, depth, valley, tap) * (1.0 - 0.94 * storm(f))
+    if kind == 2.0 {
+        let shine = bones.load(vec2i(ROW, row), 0).w
+        let pupil = bones.load(vec2i(ROW + 5, row), 0).w
+        return vec4(develop(mist(f, eye(f, v, view, sh, pupil, shine, rock, linear), p, d)), 1.0)
+    }
+    let wet = max(state.x, ramp(0.0, 0.05, 0.02 - p.y))
+    let shine = mix(grain.gloss, 0.85, wet)
+    let half = (view + f.sun.xyz).normalize()
+    let power = exp2(3.0 + 6.5 * shine)
+    let spec = pow(positive(dot(n, half)), power) * (0.04 * (power + 8.0) * 0.125) * shine
+    let fresnel = (0.035 + 0.6 * pow(1.0 - sat(dot(n, view)), 5.0)) * shine
+    let sun = dot(n, f.sun.xyz)
+    let key = f.source.xyz * sh
+    let bleed = vec3(0.9, 0.22, 0.13) * (grain.soft * sat(sun * 0.5 + 0.5))
+    let toward = lamps(f, p)
+    let glow = toward.len()
+    let lamp = vec3(1.0, 0.42, 0.085) * (glow * sat(0.35 + 0.65 * dot(n, toward / max(0.0001, glow))))
+    let light = (bounce(f, n.y) + v.earth * (0.5 - 0.5 * n.y)) * v.open + lamp + torchlight(f, d, positive(dot(n, view))) + key * (vec3(positive(sun)) + bleed * v.pigment)
+    let color = v.pigment * (grain.tone * mix(1.0, 0.7, wet))
+    let glare = surroundings(f, mirror(view, n), rock, linear) * (fresnel * v.open)
+    vec4(develop(mist(f, color * light + key * spec + glare, p, d)), 1.0)
+}

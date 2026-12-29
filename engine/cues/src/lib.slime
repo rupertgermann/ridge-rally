@@ -1,0 +1,326 @@
+//! The vocabulary shared by the game and its audio engine. The game reports
+//! what happened and where. The engine decides how that sounds from here.
+//! Everyday sounds keep the numbers the simulation has always used.
+
+/// Every cue travels as eight floats, in this order.
+@copy
+pub struct Cue {
+    pub id: i32,
+    /// Row of the moving source in `Stage`, `SKEIN` for the geese, `SELF` for
+    /// a sound the player carries along or -1 for a fixed point.
+    pub emitter: i32,
+    /// World position in metres when the sound began.
+    pub at: vec3,
+    /// 1.0 is the natural level of this source at one metre.
+    pub gain: f32,
+    /// Body size relative to a typical adult. Larger bodies sound deeper.
+    /// For `weighed` cues it is the mass relative to a wolf.
+    pub size: f32,
+    /// Meaning depends on the cue. Steps carry the surface underfoot.
+    pub detail: f32,
+}
+
+pub const CUE: usize = 8
+
+pub const SELF: i32 = -2
+
+pub const SKEIN: i32 = -3
+
+/// Continuous state, refreshed once per frame. The first `EMITTERS` floats
+/// describe the listener and the world. Four floats per creature follow:
+/// x, y, z and exertion from 0 (at rest) to 1 (flat out). The player's own
+/// levels come last.
+pub const EMITTERS: usize = 32
+
+pub const HERD: usize = 24
+
+pub const STAGE: usize = 130
+
+pub const EAR_X: usize = 0
+
+pub const EAR_Y: usize = 1
+
+pub const EAR_Z: usize = 2
+
+pub const YAW: usize = 3
+
+pub const STORM: usize = 4
+
+pub const GUST: usize = 5
+
+/// Bearing the wind blows toward, in the same radians as the player's yaw.
+pub const WIND: usize = 6
+
+pub const DAYLIGHT: usize = 7
+
+pub const HOUR: usize = 8
+
+/// Nearness of open water, from 0 to 1.
+pub const SHORE: usize = 9
+
+/// 0 in the open, 1 deep underground.
+pub const BURIAL: usize = 10
+
+pub const REALM: usize = 11
+
+pub const BIOME: usize = 12
+
+/// Trees around the listener, from 0 in the open to 1 in dense forest.
+pub const CANOPY: usize = 13
+
+pub const FIRE: usize = 14
+
+pub const FIRE_X: usize = 15
+
+pub const FIRE_Y: usize = 16
+
+pub const FIRE_Z: usize = 17
+
+pub const HEALTH: usize = 18
+
+/// The player's own effort, from 0 to 1. Drives audible breathing.
+pub const EXERTION: usize = 19
+
+/// 1 while the ears are under water.
+pub const SUBMERGED: usize = 20
+
+/// How closely a predator is pressing the player, from 0 to 1.
+pub const THREAT: usize = 21
+
+/// Horizontal speed through the air in metres per second.
+pub const AIRSPEED: usize = 22
+
+/// Height of the ear above the local ground in metres.
+pub const HEIGHT: usize = 23
+
+/// Unit vector from the ear toward the nearest open water, or zero.
+pub const SHORE_X: usize = 24
+
+pub const SHORE_Z: usize = 25
+
+/// Where the player is in a breath, in turns. Air comes in during the first
+/// half and goes out during the second. The view heaves with the same breath.
+pub const BREATH: usize = 26
+
+/// How badly the player needs air, from 0 (full lungs) to 1 (drowning).
+pub const WANT: usize = 27
+
+/// The goose at the point of the skein.
+pub const SKEIN_X: usize = 28
+
+pub const SKEIN_Y: usize = 29
+
+pub const SKEIN_Z: usize = 30
+
+/// 1 while a page covers the view. The world stands still behind it.
+pub const PAGE: usize = 31
+
+/// Share of the loudness that the player takes away from weather, water,
+/// insects, small birds and fires.
+pub const CALM: usize = 128
+
+/// The same for every animal that can be met.
+pub const TAME: usize = 129
+
+/// `gain` is the effort. `size` is a little over one for the boot that
+/// carries more and a little under for the other. In the shallows it is the
+/// depth in metres instead.
+pub const STEP: i32 = 1
+
+/// Blows of a tool carry 1 when they finish the job and 0 when they chip.
+pub const CHOP: i32 = 2
+
+pub const STONE: i32 = 3
+
+pub const SOIL: i32 = 4
+
+/// Carries the item set down, in the numbering of the belt.
+pub const PLACE: i32 = 5
+
+/// A body enters water. `gain` decides how violently, from wading in to a
+/// dive.
+pub const SPLASH: i32 = 6
+
+/// Carries the item being made.
+pub const CRAFT: i32 = 7
+
+pub const SELECT: i32 = 8
+
+/// `gain` is the speed of the fall. 1 is a jump on level ground.
+pub const LAND: i32 = 9
+
+pub const BOARD: i32 = 10
+
+pub const BRICK: i32 = 11
+
+pub const LANTERN: i32 = 12
+
+/// `size` is the heft of what is swung: 1 for the pick and less for a spear.
+/// Carries the seconds until it arrives.
+pub const SWING: i32 = 13
+
+/// Carries the seconds until the crown lands.
+pub const HINGE: i32 = 14
+
+pub const CRASH: i32 = 15
+
+/// An item goes into a crate, comes out, or is picked up. Carries the item.
+pub const HANDLE: i32 = 16
+
+/// A thrown spear comes to rest. Carries the surface it struck.
+pub const LODGE: i32 = 17
+
+/// A swimming stroke. Carries 1 under water.
+pub const STROKE: i32 = 18
+
+/// Carries the share of health lost.
+pub const HURT: i32 = 28
+
+pub const EAT: i32 = 29
+
+/// The swimmer comes up for air. Carries how empty the lungs were.
+pub const GASP: i32 = 30
+
+/// The pick is raised, or a spear drawn back when it carries 1.
+pub const DRAW: i32 = 31
+
+/// Teeth or claws meet the raised pick. `size` is the attacker's. Carries 1
+/// for a clean parry and 0 for a blow that was only softened.
+pub const PARRY: i32 = 32
+
+// Deer
+pub const ROAR: i32 = 40
+
+pub const DEER_BARK: i32 = 41
+
+/// `detail` is 1 for a calf that is lost or afraid.
+pub const BLEAT: i32 = 42
+
+pub const SNORT: i32 = 43
+
+pub const DEER_GRUNT: i32 = 44
+
+pub const DEER_CRY: i32 = 45
+
+// Wolves
+pub const HOWL: i32 = 50
+
+pub const GROWL: i32 = 51
+
+pub const SNARL: i32 = 52
+
+pub const WHINE: i32 = 53
+
+pub const YELP: i32 = 54
+
+pub const WOOF: i32 = 55
+
+pub const PANT: i32 = 56
+
+// Boar
+pub const BOAR_GRUNT: i32 = 60
+
+pub const SQUEAL: i32 = 61
+
+pub const BOAR_ROAR: i32 = 62
+
+pub const SNUFFLE: i32 = 63
+
+pub const TUSKS: i32 = 64
+
+// Bear
+pub const BEAR_ROAR: i32 = 70
+
+pub const HUFF: i32 = 71
+
+pub const JAW_POP: i32 = 72
+
+pub const BEAR_MOAN: i32 = 73
+
+// Fox and hare
+pub const FOX_SCREAM: i32 = 76
+
+pub const FOX_BARK: i32 = 77
+
+pub const FOX_YELP: i32 = 78
+
+pub const HARE_SCREAM: i32 = 80
+
+pub const THUMP: i32 = 81
+
+// Spider
+pub const HISS: i32 = 84
+
+pub const CHITTER: i32 = 85
+
+/// Carries how many feet came down together.
+pub const SKITTER: i32 = 86
+
+// Any creature
+pub const HOOF: i32 = 90
+
+pub const PAW: i32 = 91
+
+pub const BITE: i32 = 92
+
+/// `detail` is 0 for grazing, 1 for the cud and 2 for flesh.
+pub const CHEW: i32 = 93
+
+/// `detail` is 0 for a tongue and 1 for lips that suck the water in.
+pub const LAP: i32 = 94
+
+pub const SHAKE: i32 = 95
+
+pub const BLOW: i32 = 96
+
+pub const COLLAPSE: i32 = 97
+
+pub const LAST_BREATH: i32 = 98
+
+pub const RUSTLE: i32 = 99
+
+pub const BUTCHER: i32 = 100
+
+// Birds and weather
+pub const RAVEN: i32 = 110
+
+pub const MALLARD: i32 = 111
+
+pub const WINGS: i32 = 112
+
+pub const EAGLE: i32 = 113
+
+pub const GEESE: i32 = 114
+
+/// The engine delays and dulls thunder by its distance.
+pub const THUNDER: i32 = 120
+
+pub const BRANCH: i32 = 121
+
+/// Whether creatures of every kind make this sound, so that only the mass of
+/// the body tells them apart.
+pub fn weighed(id: i32) -> bool {
+    match id {
+        PANT | PAW | BITE | CHEW | LAP | SHAKE | BLOW | COLLAPSE | LAST_BREATH | RUSTLE => true,
+        _ => false,
+    }
+}
+
+// Surfaces for STEP, LAND, HOOF, PAW and COLLAPSE.
+pub const GRASS: i32 = 0
+
+pub const DIRT: i32 = 1
+
+pub const ROCK: i32 = 2
+
+pub const SAND: i32 = 3
+
+pub const SNOW: i32 = 4
+
+pub const WOOD: i32 = 5
+
+pub const SHALLOWS: i32 = 6
+
+pub const LITTER: i32 = 7
+
+pub const MASONRY: i32 = 8

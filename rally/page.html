@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#101518">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='8' fill='%23101518'/%3E%3Cpath fill='%23ff5425' d='M4 50L26 12L33 24L39 15L61 50H48L39 34L29 50H17L27 34L25 31L15 50Z'/%3E%3C/svg%3E">
+<title>Ridge Rally · Slimeworld</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101518;color:#fffae9;font:15px system-ui,sans-serif;user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}
+canvas,output{position:fixed;inset:0;width:100%;height:100%}
+output{display:grid;place-content:center;justify-items:center;text-align:center;padding:32px;background:radial-gradient(ellipse at 63% 62%,#242d30,#0c1012 66%)}
+strong{font:italic 1000 clamp(32px,7vw,98px)/1 'Arial Black',sans-serif;letter-spacing:-.06em;transform:skewX(-6deg)}
+em{color:#ff5425}small{font-weight:750;letter-spacing:.18em;margin:28px 0 16px;text-transform:uppercase}
+progress{width:100%;height:4px;background:#ffffff25;border:0;appearance:none}
+progress::-webkit-progress-bar{background:transparent}
+progress::-webkit-progress-value{background:#ff5425;transition:width .25s}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<canvas id="view" aria-label="Slimeworld lake and alpine rally circuit"></canvas>
+<canvas id="hud" aria-label="Ridge Rally. Enter to race, T for time trial. Arrow keys or WASD to drive. Escape to pause."></canvas>
+<output><strong>RIDGE <em>RALLY</em></strong><small>Surveying Lake Run</small><progress max="100" value="8"></progress></output>
