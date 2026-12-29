@@ -1,0 +1,50 @@
+name: Deploy Ridge Rally to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.repository == 'rupertgermann/ridge-rally' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fetch the game and share image from the exact push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir _site
+          fetch_pages_file() {
+            gh api "repos/$GITHUB_REPOSITORY/contents/$1?ref=$GITHUB_SHA" \
+              -H 'Accept: application/vnd.github.raw+json' > "_site/$2"
+          }
+          fetch_pages_file dist/rally.html index.html
+          fetch_pages_file public/social.jpg social.jpg
+          grep -Fq '<!doctype html>' _site/index.html
+          test "$(file --brief --mime-type _site/social.jpg)" = image/jpeg
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+
+  deploy:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

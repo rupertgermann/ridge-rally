@@ -26,7 +26,7 @@ for (const [i,part] of glsl.entries()) {
 if (lights!==2) throw Error('Expected both Slime 0.0.8 lamplight stages')
 const {outputFiles} = await build({
   entryPoints: ['rally/game.mjs'], bundle:true, write:false, format:'esm',
-  target:'es2022', minify:false, legalComments:'inline',
+  target:'es2022', minify:true, legalComments:'inline',
 })
 const result = [
   read('rally/page.html'), embed('botany'), embed('slimeworld'),
