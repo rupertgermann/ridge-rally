@@ -1,12 +1,18 @@
 # Ridge Rally
 
-Race three gravel circuits through the Slimeworld valley. Take on three rivals, chase your own ghost or run the Ridge Cup.
+Race three gravel circuits through the Slimeworld valley. Take on three rivals, chase your own ghost or win the Ridge Cup.
 
-Download [dist/rally.html](dist/rally.html) and open it in a browser with hardware-accelerated WebGL 2. The single file includes the game, its Slime modules and its audio. It runs offline.
+**[Play Ridge Rally in your browser](https://rupertgermann.github.io/ridge-rally/)** · [Play offline](#play-offline) · [Controls](#controls) · [Build](#build-and-test)
 
-[![The number 27 car clears the first jump at Sunsteppe, photographed with the replay camera](preview/ridge-rally.jpg)](preview/ridge-rally.mp4)
+[![Ridge Rally’s orange number 27 kicks up dust on a forest road](public/social.jpg)](https://rupertgermann.github.io/ridge-rally/)
 
-[Watch the 35-second gameplay capture](preview/ridge-rally.mp4). An AI driver took the wheel for the recording. The shots use the game’s driving and replay cameras, with the jump shown at half speed.
+[Watch the 35-second gameplay capture](preview/ridge-rally.mp4) or [see the first jump at Sunsteppe](preview/ridge-rally.jpg). An AI driver took the wheel for the recording. The shots use the game’s driving and replay cameras, with the jump shown at half speed.
+
+## Play offline
+
+Open [dist/rally.html](dist/rally.html) on GitHub and click **Download raw file**. Open the saved file in a browser with hardware-accelerated WebGL 2. It includes the game, its Slime modules and its audio.
+
+## First lap
 
 Press **Enter** to race. On Lake Run, hold **W** through the start lights and the first left. When the left arrow marked **5** counts down to **10 m**, hold **A**. Release **A** as the road straightens. The next call is a fast right.
 
@@ -89,6 +95,18 @@ After changing the Slime sources, install [Slime 0.0.8](https://github.com/robzi
 ```sh
 npm run build:engine
 ```
+
+## Publishing
+
+Enable the [pre-push hook](.githooks/pre-push) once per clone.
+
+```sh
+git config --local core.hooksPath .githooks
+```
+
+Run `npm run build` and commit `dist/rally.html` with your game changes. Before a push, the hook tests and rebuilds the outgoing commit in a temporary directory. It stops the push if the committed HTML is missing or differs from the local build.
+
+Every push to `main` triggers the [Pages workflow](.github/workflows/pages.yml). GitHub publishes only `dist/rally.html` as `index.html` and `public/social.jpg` as `social.jpg` from that commit. All game compilation happens locally.
 
 ## Engine credits
 

@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+while read -r local_ref local_oid remote_ref remote_oid; do
+  case "$remote_ref" in
+    refs/heads/gh-pages) continue ;;
+    refs/heads/*) ;;
+    *) continue ;;
+  esac
+  [ "$local_ref" != "(delete)" ] || continue
+
+  # Check the outgoing commit, even if the working tree has other edits.
+  (
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    git archive --prefix=game/ --output="$dir/source.tar" "$local_oid" -- . ':!preview/*.mp4'
+    tar -xf "$dir/source.tar" -C "$dir"
+    cd "$dir/game"
+    if [ -f dist/rally.html ]; then mv dist/rally.html ../committed.html; fi
+    npm ci --prefer-offline --no-audit --no-fund
+    npm test
+    npm run build
+    if ! cmp -s ../committed.html dist/rally.html; then
+      echo 'Missing or stale dist/rally.html. Run npm run build and commit dist/rally.html before pushing.' >&2
+      exit 1
+    fi
+  ) </dev/null
+done
